@@ -68,6 +68,11 @@ ENV AMQP_BROKER_PORT=5672
 ENV REDIS_CLIENT_HOST=redis
 ENV REDIS_CLIENT_PORT=6379
 
+ENV ROUTER_BIND=127.0.0.1 \
+    CLIENT_MANAGEMENT_BIND=127.0.0.1 \
+    SMPP_SERVER_PB_BIND=127.0.0.1 \
+    INTERCEPTOR_BIND=127.0.0.1
+
 # Change binding host for jcli
 RUN sed -i '/\[jcli\]/a bind=0.0.0.0' ${CONFIG_PATH}/jasmin.cfg
 # Change binding port for redis, and amqp
@@ -84,7 +89,7 @@ COPY docker/docker-entrypoint.sh /
 ENTRYPOINT ["/docker-entrypoint.sh"]
 # The jCli credentials are appended by the entrypoint from the environment, so an image whose admin pair was
 # changed still restores its persisted profile on startup rather than failing that login in silence.
-CMD ["jasmind.py", "--enable-interceptor-client", "--enable-dlr-thrower", "--enable-dlr-lookup"]
+CMD ["jasmind.py", "--enable-dlr-thrower", "--enable-dlr-lookup"]
 # Notes:
 # - jasmind is started with native dlr-thrower and dlr-lookup threads instead of standalone processes
 # - restapi (0.9rc16+) is not started in this docker configuration

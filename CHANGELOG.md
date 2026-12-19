@@ -10,6 +10,13 @@ on the fork mainline (newest first).
 
 ## Unreleased
 
+### 2026-12-13
+
+- **Security — the Docker image keeps its PB services on loopback and starts no interceptor.** The image sets
+  `ROUTER_BIND`, `CLIENT_MANAGEMENT_BIND`, `SMPP_SERVER_PB_BIND` and `INTERCEPTOR_BIND` to `127.0.0.1`, and its default
+  command drops `--enable-interceptor-client`; pass the flag as the first argument after `jasmind.py` to run
+  `interceptord`. A deployment that drives these services from another host overrides the bind variables.
+
 ### 2026-10-17
 
 - **Changed — logs are JSON lines, set up in one place, and private.** Every component now configures its logger
