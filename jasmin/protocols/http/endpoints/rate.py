@@ -14,6 +14,7 @@ from jasmin.protocols.http.errors import UrlArgsValidationError, LongContentExce
 from jasmin.protocols.http.validation import UrlArgsValidator, HttpAPICredentialValidator
 from jasmin.protocols.http.errors import HttpApiError, ServerError, AuthenticationError, InterceptorNotSetError, InterceptorNotConnectedError, InterceptorRunError, RouteNotFoundError
 from jasmin.protocols.http.endpoints import authenticate_user, encode_short_message
+from jasmin.tools.logs import format_pdu_for_log
 
 
 class Rate(Resource):
@@ -22,6 +23,7 @@ class Rate(Resource):
     def __init__(self, HTTPApiConfig, RouterPB, stats, log, interceptorpb_client):
         Resource.__init__(self)
 
+        self.config = HTTPApiConfig
         self.RouterPB = RouterPB
         self.stats = stats
         self.log = log
@@ -60,7 +62,7 @@ class Rate(Resource):
                 )
             except LongMessageExceedsMaxPartsError as e:
                 raise LongContentExceededError(str(e))
-            self.log.debug("Built base SubmitSmPDU: %s", SubmitSmPDU)
+            self.log.debug("Built base SubmitSmPDU: %s", format_pdu_for_log(SubmitSmPDU, self.config.log_privacy))
 
             # Make Credential validation
             v = HttpAPICredentialValidator('Rate', user, request, submit_sm=SubmitSmPDU)
@@ -71,7 +73,8 @@ class Rate(Resource):
 
             # Prepare for interception than routing
             routable = RoutableSubmitSm(SubmitSmPDU, user)
-            self.log.debug("Built Routable %s for SubmitSmPDU: %s", routable, SubmitSmPDU)
+            self.log.debug(
+                "Built Routable %s for SubmitSmPDU: %s", routable, format_pdu_for_log(SubmitSmPDU, self.config.log_privacy))
 
             # Should we tag the routable ?
             tags = []
@@ -120,7 +123,10 @@ class Rate(Resource):
             # Routing
             route = self.RouterPB.getMTRoutingTable().getRouteFor(routable)
             if route is None:
-                self.log.error("No route matched from user %s for SubmitSmPDU: %s", user, SubmitSmPDU)
+                self.log.error(
+                    "No route matched from user %s for SubmitSmPDU: %s",
+                    user,
+                    format_pdu_for_log(SubmitSmPDU, self.config.log_privacy))
                 raise RouteNotFoundError("No route found")
 
             # Get connector from selected route

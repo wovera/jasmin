@@ -10,6 +10,12 @@ on the fork mainline (newest first).
 
 ## Unreleased
 
+### 2026-12-19
+
+- **Security — `log_privacy` covers every submit PDU the HTTP API logs.** `/send` and `/rate` print a submit PDU as its
+  command name only when `log_privacy` is on, in the no-route and no-bound-connector errors and the debug build lines,
+  through the new `jasmin.tools.logs.format_pdu_for_log`.
+
 ### 2026-12-13
 
 - **Security — the Docker image keeps its PB services on loopback and starts no interceptor.** The image sets

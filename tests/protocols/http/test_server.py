@@ -4,6 +4,8 @@ from datetime import datetime
 from dateutil import parser
 from unittest.mock import Mock
 
+from testfixtures import LogCapture
+
 from twisted.internet import defer
 from twisted.trial.unittest import TestCase
 
@@ -48,6 +50,17 @@ class HTTPApiTestCases(TestCase):
 
     def tearDown(self):
         self.RouterPB_f.cancelPersistenceTimer()
+
+    def privateSite(self):
+        """The same API with log_privacy on, as a deployment that must not log recipients or content runs it."""
+        config = HTTPApiConfig()
+        config.log_privacy = True
+        return DummySite(HTTPApi(self.RouterPB_f, self.clientManager_f, config))
+
+    def assertLogHoldsNoSecret(self, capture, recipient, content):
+        logged = ' '.join(str(record.getMessage()) for record in capture.records)
+        self.assertNotIn(recipient, logged)
+        self.assertNotIn(content, logged)
 
 
 class PingTestCases(HTTPApiTestCases):
@@ -407,6 +420,34 @@ class SendTestCases(HTTPApiTestCases):
         self.assertEqual([], submitted)
 
     @defer.inlineCallbacks
+    def test_a_send_refused_for_no_bound_connector_logs_no_recipient_or_content_under_privacy(self):
+        self.routeOverTwoConnectors()
+        params = {b'username': self.username,
+                  b'password': b'correct',
+                  b'to': b'06155423',
+                  b'content': 'secretcode123'}
+
+        with LogCapture('jasmin-http-api') as capture:
+            response = yield self.privateSite().post(b'send', params)
+
+        self.assertEqual(response.responseCode, 412)
+        self.assertLogHoldsNoSecret(capture, '06155423', 'secretcode123')
+
+    @defer.inlineCallbacks
+    def test_a_send_refused_for_no_route_logs_no_recipient_or_content_under_privacy(self):
+        self.RouterPB_f.mt_routing_table.flush()
+        params = {b'username': self.username,
+                  b'password': b'correct',
+                  b'to': b'06155423',
+                  b'content': 'secretcode123'}
+
+        with LogCapture('jasmin-http-api') as capture:
+            response = yield self.privateSite().post(b'send', params)
+
+        self.assertEqual(response.responseCode, 412)
+        self.assertLogHoldsNoSecret(capture, '06155423', 'secretcode123')
+
+    @defer.inlineCallbacks
     def test_send_with_inurl_dlr(self):
         params = {b'username': self.username,
                   b'password': b'correct',
@@ -652,6 +693,19 @@ class RateTestCases(HTTPApiTestCases):
 
             self.assertEqual(response.responseCode, 400)
             self.assertEqual(response.value(), ('"Argument [tags] has an invalid value: [%s]."' % params['tags']).encode())
+
+    @defer.inlineCallbacks
+    def test_a_rate_refused_for_no_route_logs_no_recipient_or_content_under_privacy(self):
+        self.RouterPB_f.mt_routing_table.flush()
+
+        with LogCapture('jasmin-http-api') as capture:
+            response = yield self.privateSite().get(b'rate', {b'username': 'nathalie',
+                                                              b'password': 'correct',
+                                                              b'to': b'06155423',
+                                                              b'content': 'secretcode123'})
+
+        self.assertEqual(response.responseCode, 412)
+        self.assertLogHoldsNoSecret(capture, '06155423', 'secretcode123')
 
 
 class RateSourceAddrTestCases(HTTPApiTestCases):

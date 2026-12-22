@@ -15,7 +15,7 @@ from jasmin.routing.Routables import RoutableSubmitSm
 from jasmin.protocols.smpp.configs import SMPPClientConfig
 from jasmin.protocols.smpp.operations import SMPPOperationFactory, LongMessageExceedsMaxPartsError, count_pdus
 from jasmin.tools.tlv import format_tlvs_for_log
-from jasmin.tools.logs import mask_address
+from jasmin.tools.logs import format_pdu_for_log, mask_address
 from jasmin.tools.metrics import SEND_RESPONSES
 from jasmin.tools.tlv_encoder import normalize_custom_tlvs
 from jasmin.protocols.http.errors import (UrlArgsValidationError, LongContentExceededError, ERROR_CODE_HEADER,
@@ -117,7 +117,7 @@ class Send(Resource):
                     custom_tlvs=normalize_custom_tlvs(updated_request.args[b'custom_tlvs'][0]))
             except LongMessageExceedsMaxPartsError as e:
                 raise LongContentExceededError(str(e))
-            self.log.debug("Built base SubmitSmPDU: %s", SubmitSmPDU)
+            self.log.debug("Built base SubmitSmPDU: %s", format_pdu_for_log(SubmitSmPDU, self.config.log_privacy))
 
             # Make Credential validation
             v = HttpAPICredentialValidator('Send', user, updated_request, submit_sm=SubmitSmPDU)
@@ -136,7 +136,8 @@ class Send(Resource):
             # Prepare for interception then routing
             routedConnector = None  # init
             routable = RoutableSubmitSm(SubmitSmPDU, user)
-            self.log.debug("Built Routable %s for SubmitSmPDU: %s", routable, SubmitSmPDU)
+            self.log.debug(
+                "Built Routable %s for SubmitSmPDU: %s", routable, format_pdu_for_log(SubmitSmPDU, self.config.log_privacy))
 
             # Should we tag the routable ?
             tags = []
@@ -218,7 +219,10 @@ class Send(Resource):
             route = self.RouterPB.getMTRoutingTable().getRouteFor(routable)
             if route is None:
                 self.stats.inc('route_error_count')
-                self.log.error("No route matched from user %s for SubmitSmPDU: %s", user, routable.pdu)
+                self.log.error(
+                    "No route matched from user %s for SubmitSmPDU: %s",
+                    user,
+                    format_pdu_for_log(routable.pdu, self.config.log_privacy))
                 raise RouteNotFoundError("No route found")
 
             # Get connector from selected route
@@ -254,7 +258,9 @@ class Send(Resource):
 
             if routedConnector is None:
                 self.stats.inc('route_error_count')
-                self.log.error("Route has no bound connector to handle SubmitSmPDU: %s", routable.pdu)
+                self.log.error(
+                    "Route has no bound connector to handle SubmitSmPDU: %s",
+                    format_pdu_for_log(routable.pdu, self.config.log_privacy))
                 raise ConnectorNotFoundError("Route has no bound connectors")
 
             # Re-update SubmitSmPDU with parameters from the route's connector

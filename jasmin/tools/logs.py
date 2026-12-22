@@ -28,6 +28,12 @@ def mask_address(address, log_privacy):
     return MASKED_ADDRESS if log_privacy else address
 
 
+def format_pdu_for_log(pdu, log_privacy):
+    if log_privacy:
+        return '%s [** private **]' % pdu.commandId.name
+    return pdu
+
+
 def configure_logger(name, config):
     logger = logging.getLogger(name)
     if logger.handlers:
