@@ -52,7 +52,6 @@ class HTTPApiTestCases(TestCase):
         self.RouterPB_f.cancelPersistenceTimer()
 
     def privateSite(self):
-        """The same API with log_privacy on, as a deployment that must not log recipients or content runs it."""
         config = HTTPApiConfig()
         config.log_privacy = True
         return DummySite(HTTPApi(self.RouterPB_f, self.clientManager_f, config))
