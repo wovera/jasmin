@@ -33,7 +33,7 @@ Setup in jCli
     docker cp misc/scripts/interceptor_hash_tlv.py \\
         jasmin-tlv:/etc/jasmin/resource/interceptor_hash_tlv.py
 
-3. Make sure `interceptord` is running (it is by default in the Docker CMD):
+3. Make sure `interceptord` is running (pass `--enable-interceptor-client` first after `jasmind.py`):
 
     docker logs jasmin-tlv 2>&1 | grep interceptor
 
