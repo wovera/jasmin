@@ -14,9 +14,14 @@ from twisted.trial.unittest import TestCase
 from pika.exceptions import ConsumerCancelled
 from twisted.internet.error import ConnectionDone
 
+from jasmin.managers.configs import DLRLookupConfig
+from jasmin.managers.dlr import DLRLookup
 from jasmin.queues.configs import AmqpConfig
 from jasmin.queues.content import Content
 from jasmin.queues.factory import AmqpFactory
+from jasmin.routing.configs import RouterPBConfig, deliverSmThrowerConfig
+from jasmin.routing.router import RouterPB
+from jasmin.routing.throwers import deliverSmThrower
 
 
 @defer.inlineCallbacks
@@ -537,3 +542,32 @@ class ChannelReadyCallbackTestCase(AmqpTestCase):
         amqp.preConnect()
         amqp._on_connection_ready(connection)
         subscribe.assert_called_once_with()
+
+    def test_a_lookup_started_while_the_connection_is_opening_subscribes_once(self):
+        amqp = AmqpFactory(self.config)
+        amqp.preConnect()
+        amqp.newChannel = Mock(side_effect=lambda: defer.Deferred())
+        control_channel = defer.Deferred()
+        amqp._on_connection_ready(Mock(channel=Mock(return_value=control_channel)))
+
+        DLRLookup(DLRLookupConfig(), amqp, None).subscribe()
+        control_channel.callback(Mock())
+
+        amqp.newChannel.assert_called_once_with()
+
+    @defer.inlineCallbacks
+    def test_a_consumer_that_lost_the_connection_while_subscribing_subscribes_on_the_next_one(self):
+        for consumer in (
+                RouterPB(RouterPBConfig(), persistenceTimer=False),
+                deliverSmThrower(deliverSmThrowerConfig()),
+                DLRLookup(DLRLookupConfig(), None, None)):
+            amqp = AmqpFactory(self.config)
+            amqp.newChannel = Mock(side_effect=lambda: defer.fail(IOError('connection lost')))
+            consumer.amqpBroker = amqp
+            yield self.assertFailure(consumer.subscribe(), IOError)
+            amqp.newChannel.reset_mock()
+
+            amqp.preConnect()
+            amqp._on_connection_ready(Mock(channel=Mock(return_value=defer.succeed(Mock()))))
+
+            amqp.newChannel.assert_called_once_with()

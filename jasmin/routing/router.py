@@ -91,6 +91,10 @@ class RouterPB(pb.Avatar):
 
     @defer.inlineCallbacks
     def subscribe(self):
+        # Re-run on every later connection: these channels and their consumers die with the connection, and a
+        # broker restart takes the queues too, so inbound messages and billing requests would go unrouted.
+        self.amqpBroker.addChannelReadyCallback(self.subscribe)
+
         if self.config.mo_forward_queue:
             yield self.amqpBroker.named_queue_declare(queue=self.config.mo_forward_queue, durable=True)
             yield self.amqpBroker.named_queue_declare(queue=PARKED_QUEUE % self.config.mo_forward_queue, durable=True)
@@ -125,10 +129,6 @@ class RouterPB(pb.Avatar):
             self._on_bill_request_submit_sm_resp).addErrback(
             self.bill_request_submit_sm_resp_errback)
         self.log.info('RouterPB is consuming from routing key: %s', routingKey)
-
-        # Re-run on every later connection: these channels and their consumers die with the connection, and a
-        # broker restart takes the queues too, so inbound messages and billing requests would go unrouted.
-        self.amqpBroker.addChannelReadyCallback(self.subscribe)
 
     def rejectMessage(self, message, requeue=0):
         self.clearRequeueTimer(message)

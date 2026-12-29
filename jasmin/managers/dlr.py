@@ -88,6 +88,13 @@ class DLRLookup:
     def subscribe(self):
         """Subscribe to dlr.* queues"""
 
+        if not self.amqpBroker.connected:
+            yield self.amqpBroker.channelReady
+
+        # Re-run on every later connection: this channel and its consumer die with the connection, and a broker
+        # restart takes the queue too, so receipts would pile up with nothing looking them up.
+        self.amqpBroker.addChannelReadyCallback(self.subscribe)
+
         consumerTag = 'DLRLookup-%s' % self.pid
         queueName = LOOKUP_QUEUE % self.pid
         routing_key = 'dlr.*'
@@ -106,10 +113,6 @@ class DLRLookup:
                 queue=self.config.dlr_forward_queue, durable=True)
             yield self.amqpBroker.named_queue_declare(
                 queue=PARKED_QUEUE % self.config.dlr_forward_queue, durable=True)
-
-        # Re-run on every later connection: this channel and its consumer die with the connection, and a broker
-        # restart takes the queue too, so receipts would pile up with nothing looking them up.
-        self.amqpBroker.addChannelReadyCallback(self.subscribe)
 
     def clearRequeueTimer(self, message):
         timer = self.requeue_timers.pop(message, None)

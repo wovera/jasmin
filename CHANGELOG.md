@@ -55,6 +55,9 @@ on the fork mainline (newest first).
 - **Fixed — a consumer slow to subscribe after an AMQP reconnect no longer delays the others.** Channel-ready callbacks
   run side by side instead of one after another. The submit channel takes a submit only once it has declared its exchange
   and turned confirms on.
+- **Fixed — a consumer that loses the AMQP connection while subscribing subscribes on the next one.** The router, the
+  throwers and the DLR lookup registered for reconnects only after a first complete subscription, so one cut short at
+  startup left their queues unattended until a restart.
 - **Fixed — the submit channel is opened once on the first AMQP connection** instead of twice.
 - **Fixed — stopping a connector abandons a connection still being made** instead of letting it bind after the stop.
 - **Fixed — a failed reconnection is logged** instead of left as an unhandled error.
