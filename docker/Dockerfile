@@ -51,9 +51,11 @@ RUN chown jasmin:jasmin ${CONFIG_PATH} ${RESOURCE_PATH} ${STORE_PATH} ${LOG_PATH
 
 WORKDIR /build
 
-COPY . .
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt
 
-RUN pip install .
+COPY . .
+RUN --mount=type=cache,target=/root/.cache/pip pip install .
 
 ENV UNICODEMAP_JP=unicode-ascii
 

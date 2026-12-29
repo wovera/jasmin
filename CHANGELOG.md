@@ -37,6 +37,8 @@ on the fork mainline (newest first).
 - **Changed — a submit held for a later try leaves on the next bind** instead of when its requeue delay ends.
 - **Changed — waiting for a bind uses up no retries.** Only a submit put on the wire counts toward the trials
   `submit_error_retrial` allows.
+- **Changed — a source change no longer downloads every dependency again.** The Docker image installs
+  `requirements.txt` before it copies the source, and pip keeps its downloads between builds. Building it needs BuildKit.
 - **Changed — the Docker image starts with `log_privacy` on and billing off.** Set `SMPP_SERVER_LOG_PRIVACY`,
   `SM_LISTENER_LOG_PRIVACY`, `DLR_LOG_PRIVACY`, `HTTP_API_LOG_PRIVACY` or `BILLING_FEATURE` to override.
 - **Removed — the `account` scope of `/revoke` and `tag_account` on `/send`.** `/revoke` takes a `batch`.
