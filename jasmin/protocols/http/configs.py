@@ -5,6 +5,7 @@ Config file handler for 'http-api' section in jasmin.cfg
 import logging
 import os
 from jasmin.config import ConfigFile, LOG_PATH
+from jasmin.protocols.smpp.operations import MAX_CONCATENATED_SEGMENTS
 
 
 class HTTPApiConfig(ConfigFile):
@@ -33,5 +34,6 @@ class HTTPApiConfig(ConfigFile):
         self.log_privacy = self._getbool('http-api', 'log_privacy', False)
 
         # Long message splitting
-        self.long_content_max_parts = self._get('http-api', 'long_content_max_parts', 5)
+        self.long_content_max_parts = self._getint(
+            'http-api', 'long_content_max_parts', MAX_CONCATENATED_SEGMENTS)
         self.long_content_split = self._get('http-api', 'long_content_split', 'udh')  # sar or udh

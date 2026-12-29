@@ -115,22 +115,12 @@ class SubmitTest(OperationsTest):
         """Return the short_message of every PDU in the chain, in order."""
         return [pdu.params['short_message'] for pdu in self.collectPdus(sm, data_coding)]
 
-    def test_encode_gsm0338_escape_not_split(self):
-        """A GSM 03.38 escape sequence must stay whole across a segment boundary (TS 23.040 9.2.3.24.1).
-
-        A fixed-offset slice would end segment one on the lone 0x1B and open segment two with the euro's
-        extension code, which a handset renders as the basic-table 'e'.
-        """
-        # 152 basic septets then euro signs, so an escape pair straddles the 153-septet boundary.
-        sm = b'a' * 152 + b'\x1b\x65' * 77
+    def test_two_place_character_that_does_not_fit_opens_the_next_segment(self):
+        sm = b'a' * 152 + b'[' * 77
 
         segments = self.collectSegments(sm)
 
-        self.assertEqual(b''.join(segments), sm)
-        for segment in segments:
-            self.assertFalse(segment.endswith(b'\x1b'), 'segment ends on a bare escape')
-        # Backing each boundary off a septet costs a third segment; dividing 306 septets by 153 would say two.
-        self.assertEqual(len(segments), 3)
+        self.assertEqual(segments, [b'a' * 152, b'[' * 76, b'['])
 
     def test_encode_ucs2_surrogate_pair_not_split(self):
         """A UTF-16 surrogate pair is indivisible, so it must not straddle a segment boundary."""
@@ -152,7 +142,7 @@ class SubmitTest(OperationsTest):
             )
 
     def test_encode_binary_coding_splits_at_fixed_offsets(self):
-        """Only GSM 03.38 and UCS2 carry multi-unit characters, so a binary coding must not be second-guessed.
+        """Only the default alphabet and UCS2 carry multi-unit characters, so a binary coding must not be second-guessed.
 
         A 0x1B or a 0xD8-0xDB byte pair is ordinary data under an 8-bit or national coding; backing a boundary off
         there would shorten segments for no reason and could push a message past the parts cap.
@@ -174,7 +164,7 @@ class SubmitTest(OperationsTest):
         udhFactory = SMPPOperationFactory(
             SMPPClientConfig(id='test-id'), long_content_split='udh'
         )
-        sm = b'a' * 152 + b'\x1b\x65' * 77
+        sm = b'a' * 152 + b'[' * 77
 
         pdus = self.collectPdus(sm, opFactory=udhFactory)
 
@@ -186,14 +176,13 @@ class SubmitTest(OperationsTest):
             self.assertEqual(udh[0:3], b'\x05\x00\x03')  # UDH length, concatenation IEI, IE length
             self.assertEqual(udh[4], len(pdus))  # total parts, as the handset reads it
             self.assertEqual(udh[5], seqnum)
-            self.assertFalse(payload.endswith(b'\x1b'), 'segment ends on a bare escape')
             assembled += payload
 
         self.assertEqual(assembled, sm)
 
     def test_encode_sar_split_advertises_the_real_segment_count(self):
         """The SAR total must equal the chain length, or reassembly waits forever for a part that never comes."""
-        sm = b'a' * 152 + b'\x1b\x65' * 77
+        sm = b'a' * 152 + b'[' * 77
 
         pdus = self.collectPdus(sm)
 

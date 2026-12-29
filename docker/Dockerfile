@@ -73,6 +73,13 @@ ENV ROUTER_BIND=127.0.0.1 \
     SMPP_SERVER_PB_BIND=127.0.0.1 \
     INTERCEPTOR_BIND=127.0.0.1
 
+# Message content and numbers stay out of the logs, and billing belongs to the caller; a deployment can override each.
+ENV SMPP_SERVER_LOG_PRIVACY=True \
+    SM_LISTENER_LOG_PRIVACY=True \
+    DLR_LOG_PRIVACY=True \
+    HTTP_API_LOG_PRIVACY=True \
+    BILLING_FEATURE=False
+
 # Change binding host for jcli
 RUN sed -i '/\[jcli\]/a bind=0.0.0.0' ${CONFIG_PATH}/jasmin.cfg
 # Change binding port for redis, and amqp

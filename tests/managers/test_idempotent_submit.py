@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+
 from pika.exceptions import NackError
 from twisted.internet import defer
 
@@ -130,6 +132,23 @@ class IdempotentSubmitTestCases(SMPPClientPBProxyTestCase):
         ttl = yield self.redisClient.ttl('idem:%s' % msgid)
         self.assertTrue(self.defaultConfig.dlr_expiry - 5 < ttl <= self.defaultConfig.dlr_expiry,
                         'claim ttl was %s' % ttl)
+
+    @defer.inlineCallbacks
+    def test_the_receipt_map_outlives_the_message_validity(self):
+        yield self.connect('127.0.0.1', self.pbPort)
+        yield self.add(self.defaultConfig)
+        yield waitFor(1)
+        msgid = '99999999-9999-9999-9999-999999999999'
+        validity = timedelta(days=3)
+
+        yield self.clientManagerPB.perspective_submit_sm(
+            uid=self.uid, cid=self.defaultConfig.id, SubmitSmPDU=self.SubmitSmPDU, submit_sm_bill=None,
+            pickled=False, msgid=msgid, dlr_level=3, validity_period=str(datetime.now() + validity))
+
+        expected = validity.total_seconds() + self.defaultConfig.dlr_expiry
+        receipt_expiry = yield self.redisClient.hget('dlr:%s' % msgid, 'expiry')
+        self.assertApproximates((yield self.redisClient.ttl('dlr:%s' % msgid)), expected, 10)
+        self.assertApproximates(receipt_expiry, expected, 10)
 
     @defer.inlineCallbacks
     def test_publish_refused_by_the_broker_releases_the_claim_so_a_retry_enqueues(self):

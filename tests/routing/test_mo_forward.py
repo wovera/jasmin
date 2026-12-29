@@ -1,11 +1,13 @@
-import binascii
 import json
 import os
 import pickle
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from unittest.mock import Mock, call, patch
 
 from pika.exceptions import NackError, UnroutableError
 from smpp.pdu.operations import DeliverSM, DeliverSMResp
+from smpp.pdu.pdu_encoding import DataCodingEncoder
 from smpp.pdu.pdu_types import (CommandStatus, DataCoding, DataCodingDefault, EsmClass, EsmClassGsmFeatures,
                                  EsmClassMode, EsmClassType)
 from twisted.internet import defer, reactor, task
@@ -67,6 +69,7 @@ class MoForwardTestCase(RouterPBProxy, DeliverSmSMSCTestCase):
     def test_forwards_mo_as_json_and_skips_http(self):
         self.testDeliverSMPdu.params['data_coding'] = DataCoding(
             schemeData=DataCodingDefault.UCS2)
+        self.testDeliverSMPdu.params['short_message'] = 'hello mo'.encode('utf_16_be')
         self.testDeliverSMPdu.params['source_port'] = 123
         self.testDeliverSMPdu.custom_tlvs = [(0x1400, 2, 'octets', b'\x01\x02')]
         content = DeliverSmContent(
@@ -81,9 +84,9 @@ class MoForwardTestCase(RouterPBProxy, DeliverSmSMSCTestCase):
         self.assertEqual(record['to'], '4567')
         self.assertEqual(record['origin-connector'], 'src')
         self.assertEqual(record['coding'], 8)
-        self.assertEqual(set(record), {'id', 'from', 'to', 'origin-connector', 'coding', 'binary'})
+        self.assertEqual(set(record), {'id', 'from', 'to', 'origin-connector', 'coding', 'text', 'received_at'})
         self.assertIsInstance(record['coding'], int)
-        self.assertEqual(record['binary'], binascii.hexlify(b'hello mo').decode())
+        self.assertEqual(record['text'], 'hello mo')
         self.assertEqual(self.pbRoot_f.getMORoutingTable().getAll(), [])
         self.pbRoot_f.ackMessage.assert_called_once()
         self.pbRoot_f.rejectMessage.assert_not_called()
@@ -150,7 +153,7 @@ class MoForwardTestCase(RouterPBProxy, DeliverSmSMSCTestCase):
 
         record = yield self._get_forward()
         self.assertIsNotNone(record)
-        self.assertEqual(record['binary'], binascii.hexlify(b''.join(parts)).decode())
+        self.assertEqual(record['text'], b''.join(parts).decode())
         self.assertEqual(record['origin-connector'], connector.id)
         self.assertIsNone((yield self._get_forward()))
         self.pbRoot_f.ackMessage.assert_called_once()
@@ -215,19 +218,65 @@ class MoForwardConfirmTestCase(TestCase):
         self.assertEqual(self.router.amqpBroker.publish_confirmed.call_args.kwargs['routing_key'], 'test.mo.confirm')
 
     @defer.inlineCallbacks
-    def test_message_payload_preserves_all_bytes_with_default_coding(self):
+    def _forwarded(self, coding, **params):
         pdu = pickle.loads(self.message.content.body).pdu
-        pdu.params['short_message'] = b''
-        pdu.params['message_payload'] = b'\x00\x80\xff'
+        pdu.params['data_coding'] = DataCodingEncoder().decode(BytesIO(bytes([coding])))
+        pdu.params.update(params)
         self.message.content = DeliverSmContent(RoutableDeliverSm(pdu, Connector('src')), 'src')
 
         yield self.router.deliver_sm_callback(self.message)
 
-        payload = json.loads(self.router.amqpBroker.publish_confirmed.call_args.kwargs['content'].body)
+        return json.loads(self.router.amqpBroker.publish_confirmed.call_args.kwargs['content'].body)
+
+    @defer.inlineCallbacks
+    def test_a_text_reads_as_it_was_typed(self):
+        deliveries = [
+            (0, '48656C6C6F', 'Hello'),
+            (0, '53544F50', 'STOP'),
+            (0, '53544F50204E657773', 'STOP News'),
+            (0, '5465737420402024205F207B207D205B205D207E20656E64', 'Test @ $ _ { } [ ] ~ end'),
+            (8, '12A01241121D', '\u12a0\u1241\u121d'),
+            (8, '004800690020D83DDE00', 'Hi \U0001f600'),
+            (1, '53544F50207B4E4557537D', 'STOP {NEWS}'),
+            (3, '53544F502043414645E920A3', 'STOP CAFE\u00e9 \u00a3'),
+            (240, '53544F50', 'STOP'),
+            (243, '53544F50', 'STOP'),
+        ]
+        for coding, received, typed in deliveries:
+            payload = yield self._forwarded(coding, short_message=bytes.fromhex(received))
+            self.assertEqual((payload['coding'], payload['text']), (coding, typed))
+
+    @defer.inlineCallbacks
+    def test_a_byte_outside_ascii_at_coding_0_never_costs_the_text_around_it(self):
+        payload = yield self._forwarded(0, short_message=b'STOP caf\xe9')
+
+        self.assertEqual(payload['text'], 'STOP caf\u00e9')
+
+    @defer.inlineCallbacks
+    def test_a_cut_ucs2_text_keeps_what_can_be_read(self):
+        payload = yield self._forwarded(8, short_message=bytes.fromhex('00530054004F0050D8'))
+
+        self.assertEqual(payload['text'], 'STOP\ufffd')
+
+    @defer.inlineCallbacks
+    def test_a_coding_that_is_not_text_is_forwarded_unread(self):
+        for coding in (2, 4, 244):
+            payload = yield self._forwarded(coding, short_message=b'STOP')
+            self.assertIsNone(payload['text'])
+
+    @defer.inlineCallbacks
+    def test_message_payload_is_read_when_short_message_is_empty(self):
+        arrived = datetime.now(timezone.utc)
+
+        payload = yield self._forwarded(0, short_message=b'', message_payload=b'a long text')
+
+        received_at = datetime.fromisoformat(payload.pop('received_at'))
+        self.assertEqual(received_at.utcoffset(), timedelta(0))
+        self.assertTrue(arrived <= received_at <= datetime.now(timezone.utc))
         self.assertEqual(payload, {
             'id': self.message.content.properties['message-id'],
             'from': '1234', 'to': '4567', 'origin-connector': 'src',
-            'coding': 0, 'binary': '0080ff'})
+            'coding': 0, 'text': 'a long text'})
         self.message.channel.basic_ack.assert_called_once_with(delivery_tag=self.message.delivery_tag)
 
     @defer.inlineCallbacks

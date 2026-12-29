@@ -1,8 +1,10 @@
 import json
 
 import treq
-from twisted.internet import defer
+from smpp.twisted.protocol import SMPPSessionStates
+from twisted.internet import defer, reactor
 
+from jasmin.protocols.http.endpoints import control
 from jasmin.protocols.smpp.operations import SMPPOperationFactory
 from jasmin.protocols.smpp.configs import SMPPClientConfig
 from jasmin.protocols.smpp.stats import SMPPClientStatsCollector
@@ -45,7 +47,7 @@ class ConnectorControlTestCase(RouterPBProxy, HappySMSCTestCase):
     def settings(self, **extra):
         return dict({'host': '127.0.0.1', 'port': self.SMSCPort.getHost().port, 'username': 'smppclient1',
                      'password': 'password', 'submit_sm_throughput': 25, 'dlr_expiry': 259200,
-                     'source_addr_ton': 'ALPHANUMERIC', 'source_addr_npi': 'UNKNOWN'}, **extra)
+                     'submit_max_age_smppc_not_ready': 60, 'source_addr_ton': 'ALPHANUMERIC', 'source_addr_npi': 'UNKNOWN'}, **extra)
 
     @defer.inlineCallbacks
     def bound(self, cid):
@@ -100,6 +102,7 @@ class ConnectorControlTestCase(RouterPBProxy, HappySMSCTestCase):
         self.assertEqual((config['host'], config['submit_sm_throughput'], config['dlr_expiry'],
                           config['source_addr_ton'], config['bind']),
                          ('127.0.0.1', 25, 259200, 'ALPHANUMERIC', 'transceiver'))
+        self.assertEqual(config['submit_max_age_smppc_not_ready'], 60)
         self.assertNotIn('password', config)
         self.assertFalse(config['log_privacy'])
         self.assertTrue((yield self.status('c-new'))['started'])
@@ -247,7 +250,47 @@ class ConnectorControlTestCase(RouterPBProxy, HappySMSCTestCase):
         self.assertEqual((yield self.status('c-pace'))['config']['submit_sm_throughput'], 7.5)
 
     @defer.inlineCallbacks
+    def test_a_stop_waits_for_the_submit_in_flight_to_settle(self):
+        self.addCleanup(self.retire, 'c-settling')
+        yield self.call('PUT', 'c-settling', body=self.settings())
+        in_flight = self.clientManager_f.getConnector('c-settling')['sm_listener'].in_flight
+        in_flight.add('settling')
+        reactor.callLater(1, in_flight.clear)
+
+        code, _, body = yield self.answer((yield self.call('POST', 'c-settling', 'stop')))
+
+        self.assertEqual((code, body['running']), (200, False))
+
+    @defer.inlineCallbacks
+    def test_a_submit_held_for_an_unbound_connector_follows_it_to_its_new_address(self):
+        self.addCleanup(self.retire, 'c-moved')
+        yield self.call('PUT', 'c-moved', body=self.settings(port=1))
+        yield self.queue_one_submit('c-moved')
+        yield waitFor(1)
+        self.assertEqual((yield self.status('c-moved'))['messages_in_flight'], 1)
+
+        code, _, _ = yield self.answer((yield self.call('PUT', 'c-moved', body=self.settings())))
+
+        self.assertEqual(code, 200)
+        self.assertTrue((yield self.drained('c-moved')))
+
+    @defer.inlineCallbacks
+    def test_a_submit_held_while_unbound_goes_out_on_the_next_bind(self):
+        self.addCleanup(self.retire, 'c-rebound')
+        yield self.call('PUT', 'c-rebound', body=self.settings())
+        self.assertTrue((yield self.bound('c-rebound')))
+        smpp = self.clientManager_f.getConnector('c-rebound')['service'].SMPPClientFactory.smpp
+        smpp.sessionState = SMPPSessionStates.UNBOUND
+        yield self.queue_one_submit('c-rebound')
+        yield waitFor(1)
+
+        smpp.bindSucceeded(None, SMPPSessionStates.BOUND_TRX)
+
+        self.assertTrue((yield self.drained('c-rebound')))
+
+    @defer.inlineCallbacks
     def test_a_connector_holding_an_unsettled_submit_is_neither_stopped_nor_rebound(self):
+        self.patch(control, 'SETTLE_TIMEOUT_SECONDS', 1)
         self.addCleanup(self.retire, 'c-busy')
         yield self.call('PUT', 'c-busy', body=self.settings())
         listener = self.clientManager_f.getConnector('c-busy')['sm_listener']
@@ -263,7 +306,39 @@ class ConnectorControlTestCase(RouterPBProxy, HappySMSCTestCase):
         self.assertEqual((yield self.status('c-busy'))['messages_in_flight'], 1)
 
     @defer.inlineCallbacks
+    def test_a_submit_settling_while_the_connector_resumes_does_not_leave_it_busy(self):
+        self.patch(control, 'SETTLE_TIMEOUT_SECONDS', 1)
+        self.addCleanup(self.retire, 'c-late')
+        yield self.call('PUT', 'c-late', body=self.settings())
+        listener = self.clientManager_f.getConnector('c-late')['sm_listener']
+        listener.in_flight.add('late')
+        self.addCleanup(listener.in_flight.clear)
+        resume = self.clientManager_f.consumeSubmitSmQueue
+
+        def settle_while_resuming(connector):
+            listener.in_flight.discard('late')
+            return resume(connector)
+        self.patch(self.clientManager_f, 'consumeSubmitSmQueue', settle_while_resuming)
+
+        code, token, _ = yield self.answer((yield self.call('POST', 'c-late', 'stop')))
+
+        self.assertEqual((code, token), (409, 'connector_busy'))
+        self.assertEqual((yield self.status('c-late'))['messages_in_flight'], 0)
+
+    @defer.inlineCallbacks
+    def test_two_changes_at_once_leave_one_connector(self):
+        self.addCleanup(self.retire, 'c-twice')
+        yield self.call('PUT', 'c-twice', body=self.settings())
+
+        answers = yield defer.gatherResults([
+            self.call('PUT', 'c-twice', body=self.settings(port=port)) for port in (1, 2)])
+
+        self.assertEqual([answer.code for answer in answers], [200, 200])
+        self.assertEqual([connector['id'] for connector in self.clientManager_f.connectors].count('c-twice'), 1)
+
+    @defer.inlineCallbacks
     def test_the_first_submit_a_connector_takes_holds_off_a_stop(self):
+        self.patch(control, 'SETTLE_TIMEOUT_SECONDS', 1)
         self.addCleanup(self.retire, 'c-first')
         yield self.call('PUT', 'c-first', body=self.settings())
         self.assertTrue((yield self.bound('c-first')))

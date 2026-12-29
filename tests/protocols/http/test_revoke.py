@@ -20,7 +20,7 @@ class RevokeTestCases(HTTPApiTestCases):
         self.clientManager_f.redisClient.set.assert_not_called()
 
     @defer.inlineCallbacks
-    def test_revoke_needs_a_batch_or_an_account(self):
+    def test_revoke_needs_a_batch(self):
         response = yield self.web.post(b'revoke', {b'username': 'nathalie', b'password': 'correct',
                                                    b'ttl': b'3600'})
         self.assertEqual(response.responseCode, 400)

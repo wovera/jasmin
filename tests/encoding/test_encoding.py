@@ -9,7 +9,6 @@ from twisted.web.client import Agent
 from treq import text_content
 from treq.client import HTTPClient
 from smpp.pdu.pdu_types import EsmClassGsmFeatures, DataCodingDefault
-import messaging.sms.gsm0338
 
 from jasmin.protocols.http.configs import HTTPApiConfig
 from jasmin.protocols.http.server import HTTPApi
@@ -118,10 +117,10 @@ class CodingTestCases(RouterPBProxy, HappySMSCTestCase, SubmitSmTestCaseTools):
 
 class SubmitSmCodingTestCases(CodingTestCases):
     @defer.inlineCallbacks
-    def test_gsm0338_at(self):
-        """Testing gsm338 encoding for the @ char"""
-        _gsm0338_str = ('@' * 160)
-        yield self.run_test(content=_gsm0338_str, encoded_content=_gsm0338_str.encode('gsm0338'))
+    def test_default_alphabet_at(self):
+        """The @ char leaves as ASCII"""
+        _ascii_str = ('@' * 160)
+        yield self.run_test(content=_ascii_str, encoded_content=_ascii_str.encode('ascii'))
 
     @defer.inlineCallbacks
     def test_IA5_ASCII(self):
@@ -210,9 +209,9 @@ class SubmitSmCodingTestCases(CodingTestCases):
 
 class LongSubmitSmCodingUsingSARTestCases(CodingTestCases):
     @defer.inlineCallbacks
-    def test_gsm0338_at(self):
-        _gsm0338_str = ('@' * 612)  # 612 = 153 * 4
-        yield self.run_test(content=_gsm0338_str, encoded_content=_gsm0338_str.encode('gsm0338'))
+    def test_default_alphabet_at(self):
+        _ascii_str = ('@' * 612)  # 612 = 153 * 4
+        yield self.run_test(content=_ascii_str, encoded_content=_ascii_str.encode('ascii'))
 
     @defer.inlineCallbacks
     def test_IA5_ASCII(self):
@@ -307,9 +306,9 @@ class LongSubmitSmCodingUsingUDHTestCases(CodingTestCases):
         self.httpServer_udh.stopListening()
 
     @defer.inlineCallbacks
-    def test_gsm0338_at(self):
-        _gsm0338_str = ('@' * 612)
-        yield self.run_test(content=_gsm0338_str, encoded_content=_gsm0338_str.encode('gsm0338'), port=self.httpPort_udh)
+    def test_default_alphabet_at(self):
+        _ascii_str = ('@' * 612)
+        yield self.run_test(content=_ascii_str, encoded_content=_ascii_str.encode('ascii'), port=self.httpPort_udh)
 
     @defer.inlineCallbacks
     def test_IA5_ASCII(self):

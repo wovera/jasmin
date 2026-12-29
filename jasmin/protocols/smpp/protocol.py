@@ -145,7 +145,9 @@ class SMPPClientProtocol(twistedSMPPClientProtocol):
         self.factory.stats.inc('bound_count')
         self.factory.reconnectAttempts = 0
 
-        return twistedSMPPClientProtocol.bindSucceeded(self, result, nextState)
+        bound = twistedSMPPClientProtocol.bindSucceeded(self, result, nextState)
+        self.factory.onBound()
+        return bound
 
     def bindAsReceiver(self):
         """This is a different signature where msgHandler is taken from factory
@@ -201,8 +203,14 @@ class SMPPClientProtocol(twistedSMPPClientProtocol):
 
     def onLongSubmitSmTransactionTimeout(self, reqPDU, timeout):
         txn = self.closeLongSubmitSmTransaction(reqPDU.LongSubmitSm['msg_ref_num'])
-        errMsg = 'Long submit_sm transaction timed out after %s secs: %s' % (timeout, reqPDU)
+        errMsg = 'Long submit_sm transaction timed out after %s secs' % timeout
         txn.ackDeferred.errback(SMPPRequestTimoutError(errMsg))
+
+    def onResponseTimeout(self, reqPDU, timeout):
+        """The inherited error prints the whole PDU, recipient and content included, into every log it reaches."""
+        errMsg = '%s [seq:%s] timed out after %s secs' % (reqPDU.commandId.name, reqPDU.seqNum, timeout)
+        self.endOutboundTransactionErr(reqPDU, SMPPRequestTimoutError(errMsg))
+        self.shutdown()
 
     def startLongSubmitSmTransaction(self, reqPDU, timeout):
         if reqPDU.LongSubmitSm['msg_ref_num'] in self.longSubmitSmTxns:
@@ -255,6 +263,10 @@ class SMPPClientProtocol(twistedSMPPClientProtocol):
             raise LongSubmitSmTransactionError(
                 'Received a submit_sm_resp in a unknown transaction with msg_ref_num [%s].' % reqPDU.LongSubmitSm[
                     'msg_ref_num'])
+
+        head = self.longSubmitSmTxns[reqPDU.LongSubmitSm['msg_ref_num']]['txn'].request
+        if hasattr(head, 'on_segment_answered'):
+            head.on_segment_answered(respPDU)
 
         # Decrement pending ACKs
         if self.longSubmitSmTxns[reqPDU.LongSubmitSm['msg_ref_num']]['nack_count'] > 0:

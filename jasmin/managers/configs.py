@@ -59,20 +59,11 @@ class SMPPClientSMListenerConfig(ConfigFile):
                     'ESME_RINVSCHED':       {'count': 2,  'delay': 300},
                 }"""))
 
-        self.submit_max_age_smppc_not_ready = self._getint(
-            'sm-listener', 'submit_max_age_smppc_not_ready', 1200)
-
         self.emit_discard_dlr = self._getbool('sm-listener', 'emit_discard_dlr', True)
         self.mandatory_outcomes = bool(self._get('dlr', 'dlr_forward_queue', ''))
 
         self.submit_retrial_delay_smppc_not_ready = self._getint(
             'sm-listener', 'submit_retrial_delay_smppc_not_ready', 30)
-
-        self.dlr_lookup_retry_delay = self._getint(
-            'sm-listener', 'dlr_lookup_retry_delay', 10)
-
-        self.dlr_lookup_retry_delay = self._getint(
-            'sm-listener', 'dlr_lookup_max_retries', 2)
 
         self.log_level = logging.getLevelName(self._get('sm-listener', 'log_level', 'INFO'))
         self.log_file = self._get('sm-listener', 'log_file', '%s/messages.log' % LOG_PATH)

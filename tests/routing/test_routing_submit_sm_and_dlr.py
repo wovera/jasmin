@@ -1,4 +1,5 @@
 import copy
+import logging
 import string
 from datetime import datetime
 import random
@@ -8,6 +9,7 @@ from unittest.mock import MagicMock, Mock
 from twisted.internet import defer, reactor
 from twisted.web import server
 from twisted.web.client import Agent
+from testfixtures import LogCapture
 from treq import text_content
 from treq.client import HTTPClient
 
@@ -23,6 +25,7 @@ from tests.routing.test_router import (HappySMSCTestCase, SubmitSmTestCaseTools,
                                              composeMessage, SMPPClientManagerPBTestCase,
                                              LastClientFactory, id_generator)
 from tests.routing.test_router_smpps import SMPPClientTestCases
+from smpp.pdu.operations import SubmitSM
 from smpp.pdu.pdu_types import AddrTon, AddrNpi, RegisteredDelivery, RegisteredDeliveryReceipt, CommandId, CommandStatus
 from smpp.pdu.smpp_time import FixedOffset
 from smpp.pdu.smpp_time import SMPPRelativeTime
@@ -268,13 +271,12 @@ class HttpParameterTestCases(RouterPBProxy, HappySMSCTestCase, SubmitSmTestCaseT
                                          'skipped as a workaround'
 
     @defer.inlineCallbacks
-    def test_gsm338_chars_in_smsc_default_data_coding(self):
+    def test_symbols_in_smsc_default_data_coding(self):
         """Related to #566"""
         yield self.connect('127.0.0.1', self.pbPort)
         yield self.prepareRoutingsAndStartConnector()
 
-        # Some gsm338 chars
-        self.params['content'] = '@$ΔßÉ'
+        self.params['content'] = '@$_[]'
         self.params['coding'] = 0
         baseurl = 'http://127.0.0.1:1401/send'
 
@@ -291,9 +293,7 @@ class HttpParameterTestCases(RouterPBProxy, HappySMSCTestCase, SubmitSmTestCaseT
         # Run tests
         self.assertEqual(msgStatus, 'Success')
         self.assertEqual(1, len(self.SMSCPort.factory.lastClient.submitRecords))
-        # '@$ΔßÉ' encoded in gsm338 = '\x00\x02\x10\x1e\x1f'
-        self.assertEqual(self.SMSCPort.factory.lastClient.submitRecords[0].params['short_message'],
-                         b'\x00\x02\x10\x1e\x1f')
+        self.assertEqual(self.SMSCPort.factory.lastClient.submitRecords[0].params['short_message'], b'@$_[]')
 
     @defer.inlineCallbacks
     def test_hex_content(self):
@@ -856,12 +856,9 @@ class HttpDlrCallbackingTestCases(RouterPBProxy, HappySMSCTestCase, SubmitSmTest
         yield self.stopSmppClientConnectors()
 
         # Run tests
-        # Ensure the only the last pdu has requested a dlr
-        self.assertEqual(2, len(self.SMSCPort.factory.lastClient.submitRecords))
-        self.assertEqual(self.SMSCPort.factory.lastClient.submitRecords[0].params['registered_delivery'].receipt,
-                         RegisteredDeliveryReceipt.NO_SMSC_DELIVERY_RECEIPT_REQUESTED)
-        self.assertEqual(self.SMSCPort.factory.lastClient.submitRecords[1].params['registered_delivery'].receipt,
-                         RegisteredDeliveryReceipt.SMSC_DELIVERY_RECEIPT_REQUESTED)
+        self.assertEqual([pdu.params['registered_delivery'].receipt
+                          for pdu in self.SMSCPort.factory.lastClient.submitRecords],
+                         [RegisteredDeliveryReceipt.SMSC_DELIVERY_RECEIPT_REQUESTED] * 2)
 
         # Ensure dlr-url were called
         self.assertEqual(msgStatus, 'Success')
@@ -1193,6 +1190,38 @@ class LongSmHttpDlrCallbackingTestCases(RouterPBProxy, HappySMSCTestCase, Submit
         self.assertEqual(callArgs_level2[b'id'][0], msgId.encode())
 
 
+    @defer.inlineCallbacks
+    def test_a_report_for_one_part_is_kept_while_the_next_part_is_unanswered(self):
+        self.dlrlookup.config.dlr_lookup_max_retries = 1
+        yield self.connect('127.0.0.1', self.pbPort)
+        yield self.prepareRoutingsAndStartConnector()
+        self.clientManager_f.getConnector(self.c1.cid)['config'].dlr_scope = 'account-1'
+
+        smsc = self.SMSCPort.factory.lastClient
+        unanswered = []
+
+        def answer_first_part_only(pdu):
+            if smsc.submitRecords:
+                unanswered.append(pdu)
+            else:
+                HappySMSCTestCase.protocol.handleSubmit(smsc, pdu)
+
+        smsc.responseMap[SubmitSM] = answer_first_part_only
+
+        self.params['dlr-url'] = self.dlr_url
+        self.params['dlr-level'] = 2
+        self.params['dlr-method'] = 'GET'
+        self.params['content'] = 'A' * 200
+        yield HTTPClient(Agent(reactor)).post('http://127.0.0.1:1401/send', data=self.params)
+        yield waitUntil(lambda: unanswered)
+
+        yield smsc.trigger_DLR()
+        yield waitUntil(lambda: self.AckServerResource.render_GET.call_count == 1)
+
+        smsc.sendSubmitSmResponse(unanswered[0])
+        yield self.stopSmppClientConnectors()
+
+
 class NoResponseOnSubmitSMSCTestCase(SMPPClientManagerPBTestCase):
     protocol = NoResponseOnSubmitSMSCRecorder
 
@@ -1248,6 +1277,28 @@ class SendtoNoResponseOnSubmitSMSCTestCases(RouterPBProxy, NoResponseOnSubmitSMS
         # Run tests
         self.assertEqual(msgStatus, 'Success')
         self.assertEqual(1, len(self.SMSCPort.factory.lastClient.submitRecords))
+
+    @defer.inlineCallbacks
+    def assertUnansweredSubmitLogsNoSecret(self, content):
+        self.patch(NoResponseOnSubmitSMSCRecorder, 'submitRecords', [])
+        yield self.connect('127.0.0.1', self.pbPort)
+        yield self.prepareRoutingsAndStartConnector(reconnectOnConnectionLoss=False)
+        self.params['content'] = content
+
+        with LogCapture(('jasmin-sm-listener', 'smpp.client.%s' % self.c1.cid), level=logging.ERROR) as capture:
+            yield HTTPClient(Agent(reactor)).post('http://127.0.0.1:1401/send', data=self.params)
+            yield waitUntil(lambda: 'discarding it in doubt' in str(capture))
+        yield self.stopSmppClientConnectors()
+
+        self.assertIn('timed out', str(capture))
+        self.assertNotIn(self.params['to'], str(capture))
+        self.assertNotIn('secretcode123', str(capture))
+
+    def test_an_unanswered_submit_logs_no_recipient_or_content(self):
+        return self.assertUnansweredSubmitLogsNoSecret('secretcode123')
+
+    def test_an_unanswered_long_submit_logs_no_recipient_or_content(self):
+        return self.assertUnansweredSubmitLogsNoSecret('secretcode123' * 20)
 
 
 class SmppsDlrCallbacking(RouterPBProxy, SMPPClientTestCases, SubmitSmTestCaseTools):

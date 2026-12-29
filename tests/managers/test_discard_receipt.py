@@ -51,7 +51,7 @@ class DiscardReceiptTestCase(ListenerFixture, TestCase):
         listener, broker = self._listener()
         listener.SMPPClientFactory.smpp = Mock()
         listener.SMPPClientFactory.smpp.isBound = Mock(return_value=False)
-        over_aged = datetime.now() - timedelta(seconds=listener.config.submit_max_age_smppc_not_ready + 1)
+        over_aged = datetime.now() - timedelta(seconds=listener.SMPPClientFactory.config.submit_max_age_smppc_not_ready + 1)
         message = self._message(created_at=over_aged)
         yield listener.submit_sm_callback(message)
         broker.publish_confirmed.assert_called_once()
@@ -160,7 +160,7 @@ class DiscardReceiptTestCase(ListenerFixture, TestCase):
     def test_not_ready_discard_releases_the_idempotency_claim(self):
         listener, broker = self._listener()
         listener.redisClient.delete = Mock(return_value=defer.succeed(1))
-        over_aged = datetime.now() - timedelta(seconds=listener.config.submit_max_age_smppc_not_ready + 1)
+        over_aged = datetime.now() - timedelta(seconds=listener.SMPPClientFactory.config.submit_max_age_smppc_not_ready + 1)
 
         yield listener.submit_sm_callback(self._message(created_at=over_aged))
 
@@ -173,7 +173,7 @@ class DiscardReceiptTestCase(ListenerFixture, TestCase):
         listener, broker = self._listener()
         listener.redisClient.delete = Mock(return_value=defer.fail(Exception('redis down')))
         listener.rejectAndRequeueMessage = Mock(return_value=defer.succeed(None))
-        over_aged = datetime.now() - timedelta(seconds=listener.config.submit_max_age_smppc_not_ready + 1)
+        over_aged = datetime.now() - timedelta(seconds=listener.SMPPClientFactory.config.submit_max_age_smppc_not_ready + 1)
         message = self._message(created_at=over_aged)
 
         yield listener.submit_sm_callback(message)
@@ -188,7 +188,7 @@ class DiscardReceiptTestCase(ListenerFixture, TestCase):
         listener.redisClient.delete = Mock(return_value=defer.succeed(1))
         broker.publish_confirmed = Mock(return_value=defer.fail(Exception('dlr.discard unconfirmed')))
         listener.rejectAndRequeueMessage = Mock(return_value=defer.succeed(None))
-        over_aged = datetime.now() - timedelta(seconds=listener.config.submit_max_age_smppc_not_ready + 1)
+        over_aged = datetime.now() - timedelta(seconds=listener.SMPPClientFactory.config.submit_max_age_smppc_not_ready + 1)
 
         yield listener.submit_sm_callback(self._message(created_at=over_aged))
 

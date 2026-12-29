@@ -1048,6 +1048,9 @@ Adding a new SMPP Client connector requires knowledge of the parameters detailed
    * - **requeue_delay**
      - Delay to be considered when requeuing a rejected message
      - 120
+   * - **not_ready_max_age**
+     - How long a SMS-MT may wait for this connector to be bound before it is discarded (seconds)
+     - 1200
    * - **addr_range**
      - Indicates which MS's can send messages to this connector, seems to be an informative value
      - *Not defined*

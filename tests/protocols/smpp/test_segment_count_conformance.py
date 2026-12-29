@@ -1,10 +1,11 @@
 import csv
 import os
 
-import messaging.sms.gsm0338  # noqa: F401  (registers the 'gsm0338' codec used below)
 from twisted.trial.unittest import TestCase
 
+from jasmin.protocols.http.endpoints import encode_short_message
 from jasmin.protocols.smpp.operations import SMPPOperationFactory, count_pdus
+from tests.protocols.smpp.test_carrier_wire_conformance import SendRequest
 
 # The platform counts segments in C# before it calls us, and its web console counts them again in TypeScript to tell
 # the writer what the message will cost. All three must agree, or someone is billed for segments the screen never
@@ -20,7 +21,7 @@ UCS2_CODING = 8
 
 
 def _body(codepoints):
-    """"0041x160 20AC" - hex code points, each optionally repeated, so a case carrying a line feed or an astral
+    """"0041x159 005B" - hex code points, each optionally repeated, so a case carrying a line feed or an astral
     character stays one CSV cell."""
     text = ''
     for token in codepoints.split(' '):
@@ -51,16 +52,15 @@ class SegmentCountConformanceTestCase(TestCase):
         factory = SMPPOperationFactory()
         for case in _cases():
             text = _body(case['codepoints'])
-            # Mirrors what the HTTP API does with the caller's content before handing it to the splitter.
             if case['encoding'] == 'gsm7':
-                coding, short_message = GSM7_CODING, text.encode('gsm0338', 'replace')
+                coding, content = GSM7_CODING, text.encode()
             else:
-                coding, short_message = UCS2_CODING, text.encode('utf_16_be')
+                coding, content = UCS2_CODING, text.encode('utf_16_be')
 
             pdu = factory.SubmitSM(
                 source_addr='1423',
                 destination_addr='06155423',
-                short_message=short_message,
+                short_message=encode_short_message(SendRequest(content, b'%d' % coding)),
                 data_coding=coding,
             )
 

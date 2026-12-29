@@ -3,7 +3,7 @@ class AbstractCredentialValidator:
     agains self.action"""
 
     encoding_map = {
-        b'0': 'gsm0338',
+        b'0': 'ascii',
         b'1': 'ascii',
         b'2': None, #OCTET_UNSPECIFIED
         b'3': 'iso-8859-1',

@@ -2,6 +2,7 @@ import json
 import pickle
 import time
 from copy import copy
+from datetime import datetime, timezone
 from hashlib import md5
 
 from twisted.internet import defer, reactor
@@ -25,6 +26,11 @@ from jasmin.tools.migrations.configuration import ConfigurationMigrator
 LOG_CATEGORY = "jasmin-router"
 MO_FORWARD_PREFETCH_COUNT = 8
 DELIVER_SM_QUEUE = 'RouterPB_deliver_sm_all.durable'
+# latin-1 reads ASCII unchanged and never refuses a byte, so one stray byte cannot cost the text around it.
+TEXT_CODINGS = {
+    0x00: 'latin-1', 0x01: 'latin-1', 0x03: 'latin-1', 0x08: 'utf_16_be',
+    0xF0: 'latin-1', 0xF1: 'latin-1', 0xF2: 'latin-1', 0xF3: 'latin-1',
+}
 
 
 class RouterPB(pb.Avatar):
@@ -183,7 +189,7 @@ class RouterPB(pb.Avatar):
 
         self.activatePersistenceTimer()
 
-    def forward_mo(self, msgid, pdu, scid):
+    def forward_mo(self, msgid, pdu, scid, created_at):
         if pdu.params.get('short_message'):
             message = pdu.params['short_message']
         elif 'message_payload' in pdu.params:
@@ -192,8 +198,17 @@ class RouterPB(pb.Avatar):
             message = pdu.params['short_message']
         else:
             raise ValueError('Cannot find content in pdu')
+
+        coding = DataCodingEncoder().encode(pdu.params['data_coding'])[0]
         if isinstance(message, str):
-            message = message.encode()
+            text = message
+        elif coding in TEXT_CODINGS:
+            text = message.decode(TEXT_CODINGS[coding], errors='replace')
+        else:
+            text = None
+
+        if coding == 0 and text is not None and not text.isascii():
+            self.log.warning('MO[%s] from [cid:%s] holds bytes outside ASCII at coding 0', msgid, scid)
 
         source = pdu.params['source_addr']
         destination = pdu.params['destination_addr']
@@ -202,8 +217,9 @@ class RouterPB(pb.Avatar):
             'from': source.decode(errors='replace') if isinstance(source, bytes) else source,
             'to': destination.decode(errors='replace') if isinstance(destination, bytes) else destination,
             'origin-connector': scid.decode(errors='replace') if isinstance(scid, bytes) else scid,
-            'coding': DataCodingEncoder().encode(pdu.params['data_coding'])[0],
-            'binary': message.hex(),
+            'coding': coding,
+            'text': text,
+            'received_at': datetime.fromisoformat(created_at).astimezone(timezone.utc).isoformat(),
         }
         return Content(
             json.dumps(payload),
@@ -236,7 +252,8 @@ class RouterPB(pb.Avatar):
                 yield self.rejectMessage(message)
                 return
             try:
-                forward = self.forward_mo(msgid, routable.pdu, scid)
+                forward = self.forward_mo(
+                    msgid, routable.pdu, scid, message.content.properties['headers']['created_at'])
             except Exception as e:
                 self.log.error('Cannot build forward of MO[%s], rejecting: %s', msgid, e)
                 yield self.rejectMessage(message)

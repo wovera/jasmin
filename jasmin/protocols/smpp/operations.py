@@ -50,18 +50,30 @@ class UnknownMessageStatusError(Exception):
     """
 
 
+def chained_pdus(reqPDU):
+    """The PDU and, for a long message, every further segment, in the order they are sent."""
+    pdu = reqPDU
+    while True:
+        yield pdu
+        if not hasattr(pdu, 'nextPdu'):
+            return
+        pdu = pdu.nextPdu
+
+
 def count_pdus(pdu):
     """How many PDUs a built submit_sm chain will put on the wire, which is the message's segment count.
 
     Only the split knows it: TS 23.038 6.2.1's two-septet escapes and UTF-16 surrogate pairs are indivisible, so a
     character carried whole into the next segment can add one that dividing the length never shows.
     """
-    total = 1
-    while hasattr(pdu, 'nextPdu'):
-        pdu = pdu.nextPdu
-        total += 1
+    return sum(1 for _ in chained_pdus(pdu))
 
-    return total
+
+# TS 23.040 9.2.3.24.1: the concatenation header counts the parts in a single octet.
+MAX_CONCATENATED_SEGMENTS = 255
+
+# TS 23.038 6.2.1.1: two septets each on the handset; a segment filled by its byte count is acknowledged, then lost.
+TWO_PLACE_CHARACTERS = frozenset('[\\]^{|}~')
 
 
 class SMPPOperationFactory:
@@ -130,6 +142,7 @@ class SMPPOperationFactory:
         # Example of DLR content
         # id:IIIIIIIIII sub:SSS dlvrd:DDD submit date:YYMMDDhhmm done
         # date:YYMMDDhhmm stat:DDDDDDD err:E text: . . . . . . . . .
+        # Known gap: an MO holding id: and stat: is taken for a receipt until every SMSC is known to set esm_class.
         if 'short_message' in pdu.params:
             patterns = [
                 r"id:(?P<id>[\dA-Za-z-_]+)",
@@ -179,29 +192,41 @@ class SMPPOperationFactory:
         return self.lastLongMsgRefNum
 
     @staticmethod
-    def _splitLongMessage(longMessage, chunkLength, bits):
-        """Split an encoded message into segments that never cut a character in half.
+    def _countPlaces(message):
+        text = message.decode('latin-1') if isinstance(message, bytes) else message
+        return [2 if character in TWO_PLACE_CHARACTERS else 1 for character in text]
 
-        TS 23.038 6.2.1 encodes ten characters as a two-septet escape sequence, and TS 23.040 9.2.3.24.1 forbids
-        splitting one across segments; a UTF-16 surrogate pair is indivisible for the same reason. A fixed-offset
-        slice severs both, and the receiving handset renders the escape's second septet as its basic-table meaning
-        (so a euro sign arrives as `e`) or the lone surrogates as replacement characters. Backing the boundary off
-        by one unit spends a septet to carry the character whole into the next segment, which can add a segment.
+    @classmethod
+    def _splitDefaultAlphabet(cls, longMessage, chunkLength):
+        segments = []
+        start = used = 0
+        for position, places in enumerate(cls._countPlaces(longMessage)):
+            if used + places > chunkLength:
+                segments.append(longMessage[start:position])
+                start, used = position, 0
+            used += places
+        segments.append(longMessage[start:])
+
+        return segments
+
+    @staticmethod
+    def _splitLongMessage(longMessage, chunkLength, bits):
+        """Split an encoded message into segments that never cut a UTF-16 surrogate pair in half.
+
+        A fixed-offset slice severs the pair and the receiving handset renders the lone surrogates as replacement
+        characters. Backing the boundary off by one unit carries the character whole into the next segment, which
+        can add a segment.
         """
         step = chunkLength * 2 if bits == 16 else chunkLength
-        escape = b'\x1b' if isinstance(longMessage, bytes) else '\x1b'
         segments = []
         start = 0
 
         while start < len(longMessage):
             end = min(start + step, len(longMessage))
-            if end < len(longMessage):
-                if bits == 16 and isinstance(longMessage, bytes):
-                    codeUnit = longMessage[end - 2] << 8 | longMessage[end - 1]
-                    if 0xD800 <= codeUnit <= 0xDBFF:
-                        end -= 2
-                elif bits == 7 and longMessage[end - 1:end] == escape:
-                    end -= 1
+            if end < len(longMessage) and bits == 16 and isinstance(longMessage, bytes):
+                codeUnit = longMessage[end - 2] << 8 | longMessage[end - 1]
+                if 0xD800 <= codeUnit <= 0xDBFF:
+                    end -= 2
 
             segments.append(longMessage[start:end])
             start = end
@@ -239,6 +264,8 @@ class SMPPOperationFactory:
         longMessage = kwargs['short_message']
         if bits == 16:
             smLength = len(kwargs['short_message']) / 2
+        elif kwargs['data_coding'] == 0:
+            smLength = sum(self._countPlaces(longMessage))
         else:
             smLength = len(kwargs['short_message'])
 
@@ -247,7 +274,10 @@ class SMPPOperationFactory:
         if smLength > maxSmLength:
             # Segment on real boundaries first: a character carried whole into the next segment can add one, so the
             # count the SAR/UDH headers advertise has to come from the split rather than from dividing the length.
-            segments = self._splitLongMessage(longMessage, slicedMaxSmLength, bits)
+            if kwargs['data_coding'] == 0:
+                segments = self._splitDefaultAlphabet(longMessage, slicedMaxSmLength)
+            else:
+                segments = self._splitLongMessage(longMessage, slicedMaxSmLength, bits)
             total_segments = len(segments)
             # Refused rather than capped: sending the first N segments puts a message on the handset that is
             # silently missing its tail, with nothing anywhere reporting the loss.

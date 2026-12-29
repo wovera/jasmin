@@ -88,6 +88,8 @@ class SMPPClientManagerPB(pb.Avatar):
             try:
                 connector['chan'] = yield self.setupConnectorChannel(connector['id'])
                 connector['consumer_tag'] = None
+                # The broker took back every delivery of the channel that died.
+                connector['sm_listener'].in_flight.clear()
                 yield self.consumeSubmitSmQueue(connector)
             except Exception as e:
                 # Swallowed so one connector cannot strand the others still to be resumed.
@@ -274,6 +276,7 @@ class SMPPClientManagerPB(pb.Avatar):
 
         # Deliver_sm are sent to smListener's deliver_sm callback method
         serviceManager.SMPPClientFactory.msgHandler = smListener.deliver_sm_event_interceptor
+        serviceManager.SMPPClientFactory.onBound = smListener.requeueHeldMessages
 
         self.connectors.append({
             'id': c.id,
@@ -465,22 +468,7 @@ class SMPPClientManagerPB(pb.Avatar):
             self.log.error('Connector [%s] is already stopped.', cid)
             defer.returnValue(False)
 
-        # Reject & requeue any pending message to avoid loosing messages after
-        # clearing timers
-        if len(connector['sm_listener'].rejectTimers) > 0:
-            for msgid, timer in list(connector['sm_listener'].rejectTimers.items()):
-                if timer.active():
-                    func = timer.func
-                    kw = timer.kw
-                    timer.cancel()
-                    del connector['sm_listener'].rejectTimers[msgid]
-
-                    self.log.debug('Rejecting/requeuing msgid [%s] before stopping connector', msgid)
-                    yield func(**kw)
-
-        # Stop timers in message listeners
-        self.log.debug('Clearing sm_listener timers in connector [%s]', cid)
-        connector['sm_listener'].clearAllTimers()
+        connector['sm_listener'].requeueHeldMessages()
         connector['sm_listener'].submit_sm_q = None
 
         # Stop SMPP connector
@@ -686,11 +674,12 @@ class SMPPClientManagerPB(pb.Avatar):
                     self.log.warning("DLR is not enqueued for SubmitSmPDU [msgid:%s], RC is not connected.",
                                   c.properties['message-id'])
                 else:
+                    expiry = connector['sm_listener'].submitStateTtl(c.properties['headers'])
                     self.log.debug('Setting DLR url (%s) and level (%s) for message id:%s, expiring in %s',
                                    dlr_url,
                                    dlr_level,
                                    c.properties['message-id'],
-                                   connector['config'].dlr_expiry)
+                                   expiry)
                     # Set values and callback expiration setting
                     hashKey = "dlr:%s" % (c.properties['message-id'])
                     hashValues = {'sc': 'httpapi',
@@ -698,9 +687,9 @@ class SMPPClientManagerPB(pb.Avatar):
                                   'level': dlr_level,
                                   'method': dlr_method,
                                   'connector': dlr_connector,
-                                  'expiry': connector['config'].dlr_expiry}
+                                  'expiry': expiry}
                     yield self.redisClient.hmset(hashKey, hashValues)
-                    yield self.redisClient.expire(hashKey, connector['config'].dlr_expiry)
+                    yield self.redisClient.expire(hashKey, expiry)
             elif (isinstance(source_connector, SMPPServerProtocol) and
                   SubmitSmPDU.params['registered_delivery'].receipt != RegisteredDeliveryReceipt.NO_SMSC_DELIVERY_RECEIPT_REQUESTED):
                 # If submit_sm is successfully sent from a SMPPServerProtocol connector and DLR is

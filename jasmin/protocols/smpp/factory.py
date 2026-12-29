@@ -62,6 +62,7 @@ class SMPPClientFactory(ClientFactory):
             self.msgHandler = self.msgHandlerStub
         else:
             self.msgHandler = msgHandler
+        self.onBound = lambda: None
 
     def buildProtocol(self, addr):
         """Provision protocol

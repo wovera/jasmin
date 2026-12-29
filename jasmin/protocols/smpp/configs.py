@@ -30,6 +30,9 @@ class UnknownValue(Exception):
 
 
 class SMPPClientConfig:
+    # On the class, so a connector persisted before the setting existed still has it.
+    submit_max_age_smppc_not_ready = 1200
+
     def __init__(self, **kwargs):
         #####################
         # Generic configuration block
@@ -188,6 +191,12 @@ class SMPPClientConfig:
         self.priority_flag_max = kwargs.get('priority_flag_max', 0)
         if self.priority_flag_max not in [0, 1, 2, 3]:
             raise UnknownValue('Invalid priority_flag_max: %s' % self.priority_flag_max)
+        # How long a message may wait in the queue for the connector to be bound
+        self.submit_max_age_smppc_not_ready = kwargs.get(
+            'submit_max_age_smppc_not_ready', self.submit_max_age_smppc_not_ready)
+        if (not isinstance(self.submit_max_age_smppc_not_ready, int)
+            and not isinstance(self.submit_max_age_smppc_not_ready, float)):
+            raise TypeMismatch('submit_max_age_smppc_not_ready must be an integer or float')
 
         # DLR Message id bases from submit_sm_resp to deliver_sm, possible values:
         # [0] (default) : submit_sm_resp and deliver_sm messages IDs are on the same base.

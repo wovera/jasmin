@@ -225,6 +225,45 @@ class WireClaimTestCase(WireClaimFixture, TestCase):
         listener.rejectAndRequeueMessage.assert_called_once()
 
     @defer.inlineCallbacks
+    def test_a_bind_lost_while_the_submit_was_paced_requeues_it_with_its_claim_released(self):
+        listener, broker = self._bound_listener()
+        listener.SMPPClientFactory.smpp.isBound = Mock(side_effect=[True, False])
+        listener.SMPPClientFactory.smpp.sendDataRequest = Mock(
+            side_effect=lambda pdu: defer.fail(SMPPClientSessionStateError('Not bound')))
+
+        yield listener.submit_sm_callback(self._submit())
+
+        self.assertEqual(self._discard_reasons(broker), [])
+        self.assertIsNone((yield self.redis.get(WIRE_CLAIM_KEY % self.msgid)))
+        listener.rejectAndRequeueMessage.assert_called_once()
+
+    @defer.inlineCallbacks
+    def test_waiting_for_a_bind_uses_up_none_of_the_retries_a_refusal_gets(self):
+        listener, broker = self._bound_listener()
+        listener.SMPPClientFactory.smpp.isBound = Mock(side_effect=[False, False, True, True])
+        refusal = self._resp('wire-claim', CommandStatus.ESME_RSYSERR)
+        listener.SMPPClientFactory.smpp.sendDataRequest = Mock(return_value=defer.succeed(refusal))
+
+        for _ in range(3):
+            yield listener.submit_sm_callback(self._submit())
+
+        self.assertEqual(self._published(broker, 'dlr.submit_sm_resp'), [])
+        self.assertEqual(listener.rejectAndRequeueMessage.call_count, 3)
+
+    @defer.inlineCallbacks
+    def test_an_answer_that_cannot_be_read_settles_the_submit_in_doubt(self):
+        listener, broker = self._bound_listener()
+        answer = self._resp('wire-claim', CommandStatus.ESME_ROK)
+        answer.response.params = {'message_id': b'\xff'}
+        listener.SMPPClientFactory.smpp.sendDataRequest = Mock(return_value=defer.succeed(answer))
+        message = self._submit()
+
+        yield listener.submit_sm_callback(message)
+
+        self.assertEqual(self._discard_reasons(broker), ['in_doubt'])
+        message.channel.basic_reject.assert_called_once_with(delivery_tag=message.delivery_tag, requeue=0)
+
+    @defer.inlineCallbacks
     def test_accepted_submit_keeps_its_claim(self):
         listener, _ = self._bound_listener()
         listener.SMPPClientFactory.smpp.sendDataRequest = Mock(
@@ -451,7 +490,8 @@ class OutcomeHandoffTestCase(WireClaimFixture, TestCase):
 
         listener.SMPPClientFactory.smpp = None
         message.content.properties['headers']['created_at'] = str(
-            datetime.now() - timedelta(seconds=listener.config.submit_max_age_smppc_not_ready + 1))
+            datetime.now()
+            - timedelta(seconds=listener.SMPPClientFactory.config.submit_max_age_smppc_not_ready + 1))
         broker.publish_confirmed = Mock(return_value=defer.succeed(None))
         yield listener.submit_sm_callback(message)
 
@@ -644,6 +684,20 @@ class LongSubmitOutcomeTestCase(WireClaimFixture, TestCase):
     def test_a_nack_after_an_accepted_segment_keeps_its_id_and_count_and_stays_in_doubt(self):
         nack = GenericNack(seqNum=2, status=CommandStatus.ESME_RINVCMDLEN)
         return self._fail_after_an_accepted_segment(SMPPGenericNackTransactionError(nack, None))
+
+    @defer.inlineCallbacks
+    def test_a_nack_of_one_segment_leaves_the_unanswered_ones_in_doubt(self):
+        def send(pdu):
+            for segment in (pdu, pdu.nextPdu):
+                segment.transmitted = True
+            nack = GenericNack(seqNum=2, status=CommandStatus.ESME_RINVCMDLEN)
+            return defer.fail(SMPPGenericNackTransactionError(nack, None))
+        listener, broker = self._bound_listener()
+        listener.SMPPClientFactory.smpp.sendDataRequest = Mock(side_effect=send)
+
+        yield listener.submit_sm_callback(self._submit(body=pickle.dumps(self._long_submit())))
+
+        self.assertEqual(self._discard_reasons(broker), ['in_doubt'])
 
     @defer.inlineCallbacks
     def test_segments_are_paced_at_the_learned_rate(self):

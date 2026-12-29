@@ -54,6 +54,7 @@ class Status(Resource):
                         'dlr_scope': getattr(config, 'dlr_scope', ''),
                         'priority_flag_max': config.priority_flag_max,
                         'requeue_delay': config.requeue_delay,
+                        'submit_max_age_smppc_not_ready': config.submit_max_age_smppc_not_ready,
                         'log_privacy': config.log_privacy,
                         'source_addr_ton': config.source_addr_ton.name,
                         'source_addr_npi': config.source_addr_npi.name,

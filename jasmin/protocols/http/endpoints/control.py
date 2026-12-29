@@ -1,9 +1,10 @@
 import hmac
 import json
 import pickle
+from functools import partial
 
 from smpp.pdu.pdu_types import AddrNpi, AddrTon
-from twisted.internet import defer
+from twisted.internet import defer, reactor, task
 from twisted.web.resource import Resource
 from twisted.web.server import NOT_DONE_YET
 
@@ -25,12 +26,14 @@ SETTINGS = {
     'dlr_scope': 'dlr_scope',
     'priority_flag_max': 'priority_flag_max',
     'requeue_delay': 'requeue_delay',
+    'submit_max_age_smppc_not_ready': 'submit_max_age_smppc_not_ready',
     'log_privacy': 'log_privacy',
     'source_addr_ton': 'source_addr_ton',
     'source_addr_npi': 'source_addr_npi',
     'dest_addr_ton': 'dest_addr_ton',
     'dest_addr_npi': 'dest_addr_npi',
 }
+SETTLE_TIMEOUT_SECONDS = 10
 RECONNECT_SETTINGS = {'host', 'port', 'username', 'password', 'bindOperation'}
 ENUMS = {'source_addr_ton': AddrTon, 'dest_addr_ton': AddrTon, 'source_addr_npi': AddrNpi, 'dest_addr_npi': AddrNpi}
 
@@ -55,6 +58,12 @@ class ControlError(Exception):
         Exception.__init__(self, message)
         self.status = status
         self.token = token
+
+
+class ConnectorBusyError(ControlError):
+    def __init__(self):
+        ControlError.__init__(self, 409, ControlErrorToken.CONNECTOR_BUSY,
+                              'A submit taken from the queue is still unsettled; retry once it is')
 
 
 def connector_config(cid, body):
@@ -133,11 +142,16 @@ def json_object(request):
 
 class Connectors(ControlResource):
     """PUT /connectors/<cid> adds or replaces a connector, POST /connectors/<cid>/start|stop changes its state,
-    DELETE /connectors/<cid> retires it. Every change is persisted, so a restart comes back to it."""
+    DELETE /connectors/<cid> retires it. Changes run one at a time and each is persisted, so a restart comes back
+    to it."""
 
     def __init__(self, SMPPClientManagerPB, control_token, log):
         ControlResource.__init__(self, control_token, log)
         self.manager = SMPPClientManagerPB
+        self.changes = defer.DeferredLock()
+
+    def _handle(self, request, action):
+        return ControlResource._handle(self, request, partial(self.changes.run, action))
 
     def render_PUT(self, request):
         return self._handle(request, self._put)
@@ -154,26 +168,22 @@ class Connectors(ControlResource):
             raise ControlError(404, ControlErrorToken.CONNECTOR_NOT_FOUND, 'Unknown connector %s' % cid)
         return connector
 
-    def _busy(self, connector):
-        if connector['sm_listener'].in_flight:
-            raise ControlError(409, ControlErrorToken.CONNECTOR_BUSY,
-                               'A submit taken from the queue is still unsettled; retry once it is')
-
     @defer.inlineCallbacks
     def _quiesce(self, connector):
-        """Detach the queue consumer, then check: a submit taken while the check ran must settle before a stop."""
-        self._busy(connector)
-        if connector['consumer_tag'] is None:
-            return
-        yield connector['chan'].basic_cancel(consumer_tag=connector['consumer_tag'])
-        connector['consumer_tag'] = None
-        connector['submit_sm_q'] = None
+        """Detach the queue consumer, then give the submits it took time to settle: one may still await the SMSC."""
         listener = connector['sm_listener']
+        consumer_tag, connector['consumer_tag'] = connector['consumer_tag'], None
+        if consumer_tag is not None:
+            yield connector['chan'].basic_cancel(consumer_tag=consumer_tag)
+            connector['submit_sm_q'] = None
+        deadline = reactor.seconds() + SETTLE_TIMEOUT_SECONDS
+        while listener.in_flight and reactor.seconds() < deadline:
+            listener.requeueHeldMessages()
+            yield task.deferLater(reactor, 0.1)
         if listener.in_flight:
-            pending = set(listener.in_flight)
-            yield self.manager.consumeSubmitSmQueue(connector)
-            listener.in_flight |= pending
-            self._busy(connector)
+            if consumer_tag is not None:
+                yield self.manager.consumeSubmitSmQueue(connector)
+            raise ConnectorBusyError()
 
     @defer.inlineCallbacks
     def _put(self, request, path):
@@ -228,7 +238,8 @@ class Connectors(ControlResource):
     def _delete(self, request, path):
         cid = path[0]
         connector = self._existing(cid)
-        self._busy(connector)
+        if connector['sm_listener'].in_flight:
+            raise ConnectorBusyError()
         if connector['service'].running == 1:
             raise ControlError(409, ControlErrorToken.CONNECTOR_RUNNING,
                                'Stop the connector first, so a submit still awaiting the SMSC can settle')

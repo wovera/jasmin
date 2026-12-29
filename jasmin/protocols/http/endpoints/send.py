@@ -13,7 +13,7 @@ from smpp.pdu.pdu_types import RegisteredDeliveryReceipt, RegisteredDelivery
 
 from jasmin.routing.Routables import RoutableSubmitSm
 from jasmin.protocols.smpp.configs import SMPPClientConfig
-from jasmin.protocols.smpp.operations import SMPPOperationFactory, LongMessageExceedsMaxPartsError, count_pdus
+from jasmin.protocols.smpp.operations import SMPPOperationFactory, LongMessageExceedsMaxPartsError, count_pdus, chained_pdus
 from jasmin.tools.tlv import format_tlvs_for_log
 from jasmin.tools.logs import format_pdu_for_log, mask_address
 from jasmin.tools.metrics import SEND_RESPONSES
@@ -150,20 +150,13 @@ class Send(Resource):
                         routable.addTag(tag)
                     self.log.debug('Tagged routable %s: +%s', routable, tag)
 
-            # Set DLR bit mask on the last pdu
-            _last_pdu = routable.pdu
-            while hasattr(_last_pdu, 'nextPdu'):
-                _last_pdu = _last_pdu.nextPdu
-            # DLR setting is clearly described in #107
-            _last_pdu.params['registered_delivery'] = RegisteredDelivery(
-                RegisteredDeliveryReceipt.NO_SMSC_DELIVERY_RECEIPT_REQUESTED)
-            if updated_request.args[b'dlr'][0] == b'yes':
-                _last_pdu.params['registered_delivery'] = RegisteredDelivery(
-                    RegisteredDeliveryReceipt.SMSC_DELIVERY_RECEIPT_REQUESTED)
-                self.log.debug(
-                    "SubmitSmPDU registered_delivery is set to %s",
-                    str(_last_pdu.params['registered_delivery']))
-
+            # A carrier reports each segment on its own, so a lost one shows only when every segment asks.
+            wants_receipt = updated_request.args[b'dlr'][0] == b'yes'
+            for segment in chained_pdus(routable.pdu):
+                segment.params['registered_delivery'] = RegisteredDelivery(
+                    RegisteredDeliveryReceipt.SMSC_DELIVERY_RECEIPT_REQUESTED if wants_receipt
+                    else RegisteredDeliveryReceipt.NO_SMSC_DELIVERY_RECEIPT_REQUESTED)
+            if wants_receipt:
                 dlr_level = int(updated_request.args[b'dlr-level'][0])
                 if b'dlr-url' in updated_request.args:
                     dlr_url = updated_request.args[b'dlr-url'][0]
@@ -290,13 +283,12 @@ class Send(Resource):
 
             # Set validity_period
             if b'validity-period' in updated_request.args:
-                delta = timedelta(minutes=int(updated_request.args[b'validity-period'][0]))
-                # The window is minute-granular, so the wall-clock microseconds carry nothing; they are dropped
-                # because the absolute-time encoder derives a single tenths-of-a-second digit from them and
+                delta = timedelta(seconds=int(updated_request.args[b'validity-period'][0]))
+                # The absolute-time encoder derives a single tenths-of-a-second digit from the microseconds and
                 # rejects any instant above .9, which would discard the submit rather than send it.
                 param_updates['validity_period'] = (datetime.today() + delta).replace(microsecond=0)
                 self.log.debug(
-                    "SubmitSmPDU validity_period is set to %s (+%s minutes)",
+                    "SubmitSmPDU validity_period is set to %s (+%s seconds)",
                     routable.pdu.params['validity_period'],
                     updated_request.args[b'validity-period'][0])
 
@@ -380,8 +372,8 @@ class Send(Resource):
                 dlr_method=dlr_method,
                 dlr_connector=routedConnector.cid,
                 msgid=client_msgid,
-                tags={k[4:].decode(): v[0].decode()
-                      for k, v in updated_request.args.items() if k in (b'tag_batch', b'tag_account')},
+                tags={'batch': updated_request.args[b'tag_batch'][0].decode()}
+                if b'tag_batch' in updated_request.args else None,
                 answer_connector=True)
 
             # a falsy or Failure result must never render as Success 200
@@ -478,7 +470,6 @@ class Send(Resource):
                       b'priority': {'optional': True, 'pattern': re.compile(rb'^[0-3]$')},
                       b'lane': {'optional': True, 'pattern': re.compile(b'^(' + b'|'.join(LANES) + b')$')},
                       b'tag_batch': {'optional': True, 'pattern': TAG_PATTERN},
-                      b'tag_account': {'optional': True, 'pattern': TAG_PATTERN},
                       b'sdt': {'optional': True,
                               'pattern': re.compile(rb'^\d{2}\d{2}\d{2}\d{2}\d{2}\d{2}\d{1}\d{2}(\+|-|R)$')},
                       # Validity period validation pattern can be validated/filtered further more

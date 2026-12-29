@@ -54,7 +54,7 @@ class MoForwardRecoveryTestCase(TestCase):
         yield self.router.deliver_sm_callback(self.message)
 
         forward = self.router.amqpBroker.publish_confirmed.call_args.kwargs['content']
-        self.assertEqual(json.loads(forward.body)['binary'], b'Intercepted message'.hex())
+        self.assertEqual(json.loads(forward.body)['text'], 'Intercepted message')
         self.message.channel.basic_ack.assert_called_once_with(delivery_tag=self.message.delivery_tag)
 
     @defer.inlineCallbacks

@@ -1,14 +1,17 @@
 from unittest.mock import Mock
 
+from smpp.pdu.error import SMPPSessionInitTimoutError
 from smpp.twisted.protocol import SMPPClientProtocol as twistedSMPPClientProtocol
 from smpp.twisted.protocol import SMPPSessionStates
-from twisted.internet import task
+from twisted.internet import defer, task
 from twisted.trial.unittest import TestCase
 
+from jasmin.managers.configs import SMPPClientPBConfig
 from jasmin.protocols.smpp import factory as factory_module
 from jasmin.protocols.smpp.configs import SMPPClientConfig
 from jasmin.protocols.smpp.factory import SMPPClientFactory
 from jasmin.protocols.smpp.protocol import SMPPClientProtocol
+from jasmin.protocols.smpp.services import SMPPClientService
 
 
 class SMPPReconnectBackoffTestCase(TestCase):
@@ -46,3 +49,14 @@ class SMPPReconnectBackoffTestCase(TestCase):
         protocol.bindSucceeded(None, SMPPSessionStates.BOUND_TRX)
 
         self.assertEqual(self.factory.reconnectAttempts, 0)
+
+    def test_a_first_bind_the_smsc_never_answers_leaves_the_service_running_only_if_it_reconnects(self):
+        for reconnects in (True, False):
+            self.factory.config.reconnectOnConnectionLoss = reconnects
+            service = SMPPClientService(self.factory.config, SMPPClientPBConfig())
+            service.SMPPClientFactory.connectAndBind = Mock(
+                return_value=defer.fail(SMPPSessionInitTimoutError('no bind_resp')))
+
+            service.startService()
+
+            self.assertEqual(bool(service.running), reconnects)

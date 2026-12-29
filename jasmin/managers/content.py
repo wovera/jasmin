@@ -48,6 +48,10 @@ class PDU(Content):
         Content.__init__(self, body, children, properties)
 
 
+def normalize_smpp_msgid(smpp_msgid):
+    return smpp_msgid.decode().upper().lstrip('0')
+
+
 class DLR(Content):
     """A DLR is published to dlr.* routes for DLRLookup"""
 
@@ -71,12 +75,11 @@ class DLR(Content):
             properties['headers']['discard_reason'] = discard_reason
         if pdu_type == CommandId.submit_sm_resp and smpp_msgid is not None:
             # smpp_msgid is used to define mapping between msgid and smpp_msgid (when receiving submit_sm_resp ESME_ROK)
-            properties['headers']['smpp_msgid'] = smpp_msgid.decode().upper().lstrip('0')
+            properties['headers']['smpp_msgid'] = normalize_smpp_msgid(smpp_msgid)
         if pdu_type == CommandId.submit_sm_resp and smpp_msgids:
             # A long message is acknowledged segment by segment, each with its own id, and a receipt may
             # quote any of them, so every accepted segment must map back to this message and not only the last.
-            properties['headers']['smpp_msgids'] = ','.join(
-                each.decode().upper().lstrip('0') for each in smpp_msgids)
+            properties['headers']['smpp_msgids'] = ','.join(map(normalize_smpp_msgid, smpp_msgids))
         if pdu_type in (CommandId.deliver_sm, CommandId.data_sm):
             properties['headers']['cid'] = cid
             for k, v in dlr_details.items():

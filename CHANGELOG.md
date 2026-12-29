@@ -10,6 +10,52 @@ on the fork mainline (newest first).
 
 ## Unreleased
 
+### 2026-12-29
+
+- **Changed — `coding=0` carries ASCII.** `/send`, `/rate` and `/segments` encode the content of a `coding=0` request as
+  ASCII instead of GSM 03.38 and answer 400 when it holds anything but LF, CR and printable ASCII, or a backtick; send
+  such text with `coding=8`. `[ \ ] ^ { | } ~` count two places when a long message is split. Long content submitted
+  over SMPPc at `data_coding` 0 is split by the same rule.
+- **Changed — a forwarded MO carries `text`.** The `[router] mo_forward_queue` record holds the message decoded by its
+  coding (0, 1, 3 and 0xF0 to 0xF3 as Latin-1, 8 as UTF-16BE) in `text` instead of its bytes in `binary`. `text` is
+  null for any other coding. `received_at` is the moment the message arrived, in UTC, so a forward held up by the broker
+  still says when it came in.
+- **Changed — every segment of a long message requests a receipt** when `/send` is called with `dlr=yes`, not only the
+  last one, so a caller receives one level-2 receipt per segment.
+- **Changed — `long_content_max_parts` defaults to 255** instead of 5, the most a concatenated message can hold, so
+  nothing is refused unless the setting lowers it.
+- **Changed — how long a submit waits for a bind is a connector setting.** `submit_max_age_smppc_not_ready` (default
+  1200 seconds) moves from `[sm-listener]` to the connector: jCli `not_ready_max_age`, `PUT /connectors/<cid>` and
+  `/status`. The `dlr_lookup_retry_delay` and `dlr_lookup_max_retries` copies `[sm-listener]` never read are gone.
+- **Changed — an HTTP submit's receipt map outlives its validity.** It is kept until `dlr_expiry` after the last moment
+  the submit may be sent, as the wire claim is, so a validity longer than `dlr_expiry` no longer loses its receipts.
+- **Changed — a receipt waits out a Redis outage.** A lookup Redis cannot answer, a server still loading its data
+  included, is retried every `dlr_lookup_retry_delay` and uses up none of `dlr_lookup_max_retries`, instead of being
+  parked. Nothing is published to `dlr.deliver_sm.parked` or a lookup's `dlr.submit_sm_resp.parked` any more.
+- **Changed — stopping or rebinding a connector waits for its submits.** The control endpoint puts back what the
+  connector was holding for a later try and gives a submit awaiting the SMSC up to 10 seconds to settle before it
+  answers `409 connector_busy`. Changes to connectors run one at a time.
+- **Changed — a submit held for a later try leaves on the next bind** instead of when its requeue delay ends.
+- **Changed — waiting for a bind uses up no retries.** Only a submit put on the wire counts toward the trials
+  `submit_error_retrial` allows.
+- **Changed — the Docker image starts with `log_privacy` on and billing off.** Set `SMPP_SERVER_LOG_PRIVACY`,
+  `SM_LISTENER_LOG_PRIVACY`, `DLR_LOG_PRIVACY`, `HTTP_API_LOG_PRIVACY` or `BILLING_FEATURE` to override.
+- **Removed — the `account` scope of `/revoke` and `tag_account` on `/send`.** `/revoke` takes a `batch`.
+- **Removed — `will_be_retried` in a forwarded outcome.** It was always false.
+- **Fixed — a bind lost just before a submit was sent requeues it** with its wire claim released, instead of discarding
+  it.
+- **Fixed — a `submit_sm_resp` that cannot be processed settles its submit.** It is discarded `in_doubt`; it stayed
+  unsettled and held the connector's only prefetch slot.
+- **Fixed — a first bind the SMSC never answers is retried** instead of leaving the connector stopped.
+- **Fixed — stopping a connector whose wire claim release was being retried** raised `TypeError`.
+- **Changed — `validity-period` is in seconds** instead of minutes on `/send`, so a caller can name the moment a message
+  stops being worth sending instead of rounding it to the next minute.
+- **Fixed — a receipt no longer has to wait for the whole long submit.** Each accepted segment's SMSC id is mapped as
+  soon as its `submit_sm_resp` arrives; a receipt that beat the last segment's answer by more than the lookup's retry
+  window was dropped.
+- **Fixed — a `generic_nack` of one segment no longer refuses the whole long message.** With other segments already sent
+  and unanswered, the message is discarded `in_doubt` instead of `exception`.
+
 ### 2026-12-19
 
 - **Security — `log_privacy` covers every submit PDU the HTTP API logs.** `/send` and `/rate` print a submit PDU as its
@@ -131,10 +177,7 @@ on the fork mainline (newest first).
 - **Fixed — receipt lookups are bounded.** The DLR lookup consumer takes at most 64 unsettled receipts. An
   unconfirmed outcome forward is retried with a doubling delay capped at 300 seconds and, after 10 failed
   forwards of that receipt (counted per routing key, `dlr_scope`, message-id and status), published to the
-  durable `<dlr_forward_queue>.parked` queue; a receipt that cannot be parked either keeps being retried. A
-  receipt whose Redis lookup fails `dlr_lookup_max_retries` times is published whole and persistent to the
-  durable `<routing key>.parked` queue (`dlr.deliver_sm.parked`, `dlr.submit_sm_resp.parked`) and acked once
-  that is confirmed, instead of being rejected. The
+  durable `<dlr_forward_queue>.parked` queue; a receipt that cannot be parked either keeps being retried. The
   SMSC-id mapping is installed before the outcome is forwarded, and the outcome before any HTTP receipt is
   thrown. A terminal receipt for an HTTP-submitted message no longer deletes its dlr map: it expires with
   `dlr_expiry`, so an acceptance still being forwarded and the other segments' receipts resolve. A discard no

@@ -4,6 +4,7 @@ import math
 import pickle
 import time
 from datetime import datetime, timedelta
+from functools import partial
 from uuid import uuid4
 
 from dateutil import parser
@@ -19,13 +20,13 @@ from smpp.pdu.error import SMPPRequestTimoutError, SMPPGenericNackTransactionErr
 from jasmin.tools.logs import configure_logger, mask_address
 from jasmin.managers.configs import SMPPClientPBConfig
 from jasmin.managers.content import (SubmitSmRespContent, DeliverSmContent, SubmitSmRespBillContent, DLR, Discard,
-                                     IN_DOUBT)
-from jasmin.managers.dlr import PARKED_QUEUE
+                                     IN_DOUBT, normalize_smpp_msgid)
+from jasmin.managers.dlr import PARKED_QUEUE, queue_msgid_key
 from jasmin.queues.delivery import DeliveryMessage
 from jasmin.tools.jitter import backoff, jittered
 from jasmin.tools.metrics import DISCARDS, RECEIPT_STATES, RECEIPTS
 from jasmin.protocols.smpp.error import *
-from jasmin.protocols.smpp.operations import SMPPOperationFactory, count_pdus
+from jasmin.protocols.smpp.operations import SMPPOperationFactory, chained_pdus, count_pdus
 from jasmin.tools.tlv import format_tlvs_for_log
 from jasmin.routing.Routables import RoutableDeliverSm
 from jasmin.routing.jasminApi import Connector
@@ -84,16 +85,6 @@ return 0
 '''
 
 
-def chained_pdus(reqPDU):
-    """The PDU and, for a long message, every further segment, in the order they are sent."""
-    pdu = reqPDU
-    while True:
-        yield pdu
-        if not hasattr(pdu, 'nextPdu'):
-            return
-        pdu = pdu.nextPdu
-
-
 def segment_responses(reqPDU):
     """Each segment's own submit_sm_resp, in the order the segments were sent; none for a single submit."""
     return [pdu.response for pdu in chained_pdus(reqPDU) if getattr(pdu, 'response', None) is not None]
@@ -140,7 +131,6 @@ class SMPPClientSMListener:
         self.discard_retrials = {}
         self.handoff_retrials = {}
         self.answered = {}
-        self.qosTimer = None
         self.last_dequeued_created_at = None
         self.last_ready_count = 0
         self.learned_rate = None
@@ -154,7 +144,6 @@ class SMPPClientSMListener:
     def setSubmitSmQ(self, queue):
         self.log.debug('Setting a new submit_sm_q: %s', queue)
         self.submit_sm_q = queue
-        self.in_flight.clear()
 
     def clearRejectTimer(self, msgid):
         if msgid in self.rejectTimers:
@@ -163,20 +152,11 @@ class SMPPClientSMListener:
                 timer.cancel()
             del self.rejectTimers[msgid]
 
-    def clearRejectTimers(self):
-        for msgid, timer in list(self.rejectTimers.items()):
+    def requeueHeldMessages(self):
+        """Run every delayed requeue now, instead of when its delay ends."""
+        for timer in self.rejectTimers.values():
             if timer.active():
-                timer.cancel()
-            del self.rejectTimers[msgid]
-
-    def clearQosTimer(self):
-        if self.qosTimer is not None and self.qosTimer.called is False:
-            self.qosTimer.cancel()
-            self.qosTimer = None
-
-    def clearAllTimers(self):
-        self.clearQosTimer()
-        self.clearRejectTimers()
+                timer.reset(0)
 
     @defer.inlineCallbacks
     def rejectAndRequeueMessage(self, message, delay=True):
@@ -263,14 +243,15 @@ class SMPPClientSMListener:
             return parser.parse(headers['expiration'])
         return parser.parse(headers['created_at']) + timedelta(seconds=self.SMPPClientFactory.config.dlr_expiry)
 
-    def wireClaimTtl(self, headers):
-        """Past the deadline no delivery is sent, so a claim that outlives it covers every delivery of the submit."""
+    def submitStateTtl(self, headers):
+        """How long Redis keeps what is known about a submit: nothing is sent past its deadline, and what was sent just
+        before it can still be reported for dlr_expiry."""
         remaining = (self.submissionDeadline(headers) - datetime.now()).total_seconds()
         return math.ceil(max(0, remaining) + self.SMPPClientFactory.config.dlr_expiry)
 
     def claimWire(self, msgid, headers):
         return self.redisClient.set(WIRE_CLAIM_KEY % msgid, self.SMPPClientFactory.config.id,
-                                    expire=self.wireClaimTtl(headers), only_if_not_exists=True)
+                                    expire=self.submitStateTtl(headers), only_if_not_exists=True)
 
     @defer.inlineCallbacks
     def requeueRefused(self, message, delay):
@@ -305,7 +286,7 @@ class SMPPClientSMListener:
         self.answered[msgid] = handoffs
         try:
             yield self.redisClient.set(OUTCOME_KEY % msgid, pickle.dumps(handoffs, self.pickleProtocol),
-                                       expire=self.wireClaimTtl(message.content.properties['headers']))
+                                       expire=self.submitStateTtl(message.content.properties['headers']))
         except Exception as e:
             self.log.error("Outcome of SubmitSmPDU[%s] recorded only in this process: %s", msgid, e)
 
@@ -359,6 +340,9 @@ class SMPPClientSMListener:
         self.in_flight.add(message.content.properties['message-id'])
         return self.submit_sm_callback(message)
 
+    def isBound(self):
+        return self.SMPPClientFactory.smpp is not None and self.SMPPClientFactory.smpp.isBound()
+
     def oldest_ready_age_seconds(self):
         if self.last_dequeued_created_at is None:
             return None
@@ -383,12 +367,6 @@ class SMPPClientSMListener:
             self.last_ready_count = max(0, self.last_ready_count - 1)
 
             self.log.debug("Callbacked a submit_sm with a SubmitSmPDU[%s] (?): %s", msgid, SubmitSmPDU)
-
-            # Update submit_sm retrial tracker
-            if msgid in self.submit_retrials:
-                self.submit_retrials[msgid] += 1
-            else:
-                self.submit_retrials[msgid] = 1
 
             # Verify if message is a SubmitSm PDU
             if isinstance(SubmitSmPDU, SubmitSM) is False:
@@ -416,52 +394,21 @@ class SMPPClientSMListener:
                 yield self._discard(message, 'expired')
                 defer.returnValue(False)
 
-            # SMPP Client should be already connected
-            if self.SMPPClientFactory.smpp is None:
-                created_at = parser.parse(message.content.properties['headers']['created_at'])
-                msgAge = datetime.now() - created_at
-                if msgAge.total_seconds() > self.config.submit_max_age_smppc_not_ready:
+            if not self.isBound():
+                age = (datetime.now() - parser.parse(headers['created_at'])).total_seconds()
+                if age > self.SMPPClientFactory.config.submit_max_age_smppc_not_ready:
                     self.log.error(
-                        "SMPPC [cid:%s] is not connected: Discarding (#%s) SubmitSmPDU[%s], over-aged %s seconds.",
-                        self.SMPPClientFactory.config.id, self.submit_retrials[msgid],
-                        msgid, msgAge.total_seconds())
+                        "SMPPC [cid:%s] is not bound: Discarding SubmitSmPDU[%s], over-aged %s seconds.",
+                        self.SMPPClientFactory.config.id, msgid, age)
                     yield self._discard(message, 'smppc_not_ready')
                     defer.returnValue(False)
-                else:
-                    if self.config.submit_retrial_delay_smppc_not_ready:
-                        delay_str = ' with delay %s seconds' % self.config.submit_retrial_delay_smppc_not_ready
-                    else:
-                        delay_str = ''
-                    self.log.error(
-                        "SMPPC [cid:%s] is not connected: Requeuing (#%s) SubmitSmPDU[%s]%s, aged %s seconds.",
-                        self.SMPPClientFactory.config.id, self.submit_retrials[msgid],
-                        msgid, delay_str, msgAge.total_seconds())
-                    yield self.rejectAndRequeueMessage(message,
-                                                       delay=self.config.submit_retrial_delay_smppc_not_ready)
-                    defer.returnValue(False)
-
-            # SMPP Client should be already bound as transceiver or transmitter
-            if self.SMPPClientFactory.smpp.isBound() is False:
-                created_at = parser.parse(message.content.properties['headers']['created_at'])
-                msgAge = datetime.now() - created_at
-                if msgAge.total_seconds() > self.config.submit_max_age_smppc_not_ready:
-                    self.log.error(
-                        "SMPPC [cid:%s] is not bound: Discarding (#%s) SubmitSmPDU[%s], over-aged %s seconds.",
-                        self.SMPPClientFactory.config.id, self.submit_retrials[msgid],
-                        msgid, msgAge.total_seconds())
-                    yield self._discard(message, 'smppc_not_ready')
-                    defer.returnValue(False)
-                else:
-                    if self.config.submit_retrial_delay_smppc_not_ready:
-                        delay_str = ' with delay %s seconds' % self.config.submit_retrial_delay_smppc_not_ready
-                    else:
-                        delay_str = ''
-                    self.log.error("SMPPC [cid:%s] is not bound: Requeuing (#%s) SubmitSmPDU[%s]%s, aged %s seconds.",
-                                   self.SMPPClientFactory.config.id, self.submit_retrials[msgid],
-                                   msgid, delay_str, msgAge)
-                    yield self.rejectAndRequeueMessage(
-                        message, delay=self.config.submit_retrial_delay_smppc_not_ready)
-                    defer.returnValue(False)
+                self.log.error(
+                    "SMPPC [cid:%s] is not bound: Holding SubmitSmPDU[%s] for %s seconds or the next bind, aged %s "
+                    "seconds.", self.SMPPClientFactory.config.id, msgid,
+                    self.config.submit_retrial_delay_smppc_not_ready, age)
+                yield self.rejectAndRequeueMessage(
+                    message, delay=self.config.submit_retrial_delay_smppc_not_ready)
+                defer.returnValue(False)
 
             # Validate per-message TLVs against the connector's rule set
             # (required + max-length), then resolve their wire types from
@@ -497,19 +444,16 @@ class SMPPClientSMListener:
                 yield self._discard(message, 'tlv')
                 defer.returnValue(False)
 
-            for scope in ('batch', 'account'):
-                tag = headers.get('tag_%s' % scope)
-                if tag:
-                    try:
-                        revoked = yield self.redisClient.exists('revoked:%s:%s' % (scope, tag))
-                    except Exception as e:
-                        self.log.warning(
-                            "Revoke check failed for [scope:%s] [tag:%s]: %s, sending as not revoked",
-                            scope, tag, e)
-                        revoked = False
-                    if revoked:
-                        yield self._discard(message, 'revoked')
-                        defer.returnValue(False)
+            batch = headers.get('tag_batch')
+            if batch:
+                try:
+                    revoked = yield self.redisClient.exists('revoked:batch:%s' % batch)
+                except Exception as e:
+                    self.log.warning("Revoke check failed for [batch:%s]: %s, sending as not revoked", batch, e)
+                    revoked = False
+                if revoked:
+                    yield self._discard(message, 'revoked')
+                    defer.returnValue(False)
 
             if self.qos_last_submit_sm_at is None:
                 self.qos_last_submit_sm_at = datetime(1970, 1, 1)
@@ -541,6 +485,11 @@ class SMPPClientSMListener:
             if not claimed:
                 yield self.settleAnsweredOrInDoubt(message)
                 defer.returnValue(False)
+            if not self.isBound():
+                self.log.error("SMPPC [cid:%s] lost its bind before SubmitSmPDU[%s] was sent, requeuing it.",
+                               self.SMPPClientFactory.config.id, msgid)
+                yield self.requeueRefused(message, self.config.submit_retrial_delay_smppc_not_ready)
+                defer.returnValue(False)
 
             schedule = timedelta(seconds=(count_pdus(SubmitSmPDU) - 1) * getattr(SubmitSmPDU, 'segment_interval', 0))
             remaining = (deadline - datetime.now()).total_seconds()
@@ -554,16 +503,18 @@ class SMPPClientSMListener:
                 self.qos_last_submit_sm_at = datetime.now() + schedule
 
             # Finally: send the sms !
-            self.log.debug("Sending SubmitSmPDU[%s] through SMPPClientFactory [cid:%s] after %s requeues.",
+            self.submit_retrials[msgid] = self.submit_retrials.get(msgid, 0) + 1
+            self.log.debug("Sending SubmitSmPDU[%s] through SMPPClientFactory [cid:%s], attempt %s.",
                            msgid, self.SMPPClientFactory.config.id, self.submit_retrials[msgid])
+            SubmitSmPDU.on_segment_answered = partial(self.mapSegmentReceipt, msgid)
             d = self.SMPPClientFactory.smpp.sendDataRequest(SubmitSmPDU)
             d.addCallback(self.submit_sm_resp_event, message)
             yield d
         except Exception as e:
-            # Only bytes on the wire can have reached the SMSC, and only a generic_nack answering this very request
+            # Only bytes on the wire can have reached the SMSC, and only a generic_nack answering the one request sent
             # proves it refused them; anything else after transmission leaves the outcome unknown.
-            transmitted = isinstance(SubmitSmPDU, SubmitSM) and any(
-                getattr(pdu, 'transmitted', False) for pdu in chained_pdus(SubmitSmPDU))
+            transmitted = sum(getattr(pdu, 'transmitted', False) for pdu in chained_pdus(SubmitSmPDU)) \
+                if isinstance(SubmitSmPDU, SubmitSM) else 0
             accepted = segment_smpp_msgids(SubmitSmPDU) if transmitted else []
             if accepted:
                 self.log.error("Long SubmitSmPDU[%s] through [cid:%s] failed after %s accepted segments, the rest in "
@@ -575,7 +526,7 @@ class SMPPClientSMListener:
                 yield self.recordOutcome(message, handoffs)
                 yield self.handOffOutcome(message, handoffs)
                 defer.returnValue(False)
-            if transmitted and not isinstance(e, SMPPGenericNackTransactionError):
+            if transmitted > 1 or (transmitted and not isinstance(e, SMPPGenericNackTransactionError)):
                 self.log.error("SubmitSmPDU[%s] got no definite answer through [cid:%s], discarding it in doubt: %s",
                                msgid, self.SMPPClientFactory.config.id, e)
                 yield self._discard(message, IN_DOUBT)
@@ -586,10 +537,28 @@ class SMPPClientSMListener:
             defer.returnValue(False)
 
     @defer.inlineCallbacks
+    def mapSegmentReceipt(self, msgid, response):
+        """A segment can be delivered and reported while later ones are unanswered, so its receipt is made findable
+        at once instead of with the whole submit's outcome."""
+        if response.status != CommandStatus.ESME_ROK:
+            return
+        try:
+            connector_type, expiry = yield self.redisClient.hmget('dlr:%s' % msgid, ['sc', 'expiry'])
+            if connector_type is None:
+                return
+            key = queue_msgid_key(getattr(self.SMPPClientFactory.config, 'dlr_scope', ''),
+                                  normalize_smpp_msgid(response.params['message_id']))
+            yield self.redisClient.hmset(key, {'msgid': msgid, 'connector_type': connector_type})
+            yield self.redisClient.expire(key, expiry)
+        except Exception as e:
+            self.log.warning("Segment receipt of [msgid:%s] not mapped early: %s", msgid, e)
+
+    @defer.inlineCallbacks
     def submit_sm_resp_event(self, r, amqpMessage):
         msgid = amqpMessage.content.properties['message-id']
         total_bill_amount = 0.0
         will_be_retried = False
+        settled = False
 
         try:
             response, accepted = settling_response(r)
@@ -682,6 +651,7 @@ class SMPPClientSMListener:
                     if self.submit_retrials[msgid] < retrial['count']:
                         yield self.requeueRefused(amqpMessage, delay)
                         will_be_retried = True
+                        settled = True
 
                 # Do not log text for privacy reasons
                 # Added in #691
@@ -724,6 +694,7 @@ class SMPPClientSMListener:
                 handoffs = [('messaging', 'dlr.submit_sm_resp', dlr)]
                 yield self.recordOutcome(amqpMessage, handoffs)
                 yield self.handOffOutcome(amqpMessage, handoffs)
+                settled = True
 
                 if total_bill_amount > 0:
                     pubQueueName = 'bill_request.submit_sm_resp.%s' % submit_sm_resp_bill.user.uid
@@ -746,6 +717,8 @@ class SMPPClientSMListener:
                                               content=content)
         except Exception as e:
             self.log.error('(%s) while handling submit_sm_resp pdu for msgid:%s: %s', type(e), msgid, e)
+            if not settled:
+                yield self._discard(amqpMessage, IN_DOUBT)
         else:
             if will_be_retried:
                 defer.returnValue(False)
@@ -758,9 +731,7 @@ class SMPPClientSMListener:
         """
         if error.check(ConsumerCancelled) is None:
             # @todo: implement this errback
-            # For info, this errback is called whenever:
-            # - an error has occurred inside submit_sm_callback
-            # - the qosTimer has been cancelled (self.clearQosTimer())
+            # For info, this errback is called whenever an error has occurred inside submit_sm_callback
             try:
                 error.raiseException()
             except Exception as e:

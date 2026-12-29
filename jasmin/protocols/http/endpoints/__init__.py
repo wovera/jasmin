@@ -5,10 +5,10 @@
 import binascii
 import re
 
-import messaging.sms.gsm0338  # noqa: F401  (registers the 'gsm0338' codec encode_short_message asks for)
-
 from jasmin.protocols.http.errors import UrlArgsValidationError, AuthenticationError
 
+# The characters a live SMSC delivered intact at data_coding 0; it turned a backtick and a tab into spaces.
+DEFAULT_ALPHABET_PATTERN = re.compile(r'[\n\r\x20-\x5f\x61-\x7e]*')
 TAG_PATTERN = re.compile(rb'^[A-Za-z0-9_.:-]{1,64}$')
 
 
@@ -35,8 +35,11 @@ def encode_short_message(request):
     if request.args[b'coding'][0] != b'0':
         return content
 
-    # 7 bit coding is counted and split in septets, so utf8 is transcoded here rather than carried as its bytes.
-    short_message = (content.decode() if isinstance(content, bytes) else content).encode('gsm0338', 'replace')
+    text = content.decode() if isinstance(content, bytes) else content
+    if DEFAULT_ALPHABET_PATTERN.fullmatch(text) is None:
+        raise UrlArgsValidationError('The content holds characters that coding 0 cannot carry. Send it with coding 8.')
+
+    short_message = text.encode('ascii')
     request.args[b'content'][0] = short_message
 
     return short_message

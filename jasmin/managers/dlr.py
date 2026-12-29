@@ -4,7 +4,7 @@ from twisted.internet import defer
 from twisted.internet import reactor
 from twisted.internet.error import AlreadyCalled, AlreadyCancelled
 from pika.exceptions import ConsumerCancelled
-from txredisapi import ConnectionError
+from txredisapi import RedisError
 from smpp.pdu.pdu_types import RegisteredDeliveryReceipt
 
 from jasmin.tools.logs import configure_logger
@@ -48,10 +48,6 @@ def queue_msgid_key(dlr_scope, smpp_msgid):
     if dlr_scope:
         return "queue-msgid:%s:%s" % (dlr_scope, smpp_msgid)
     return "queue-msgid:%s" % smpp_msgid
-
-
-class RedisError(Exception):
-    """Raised for any Redis connectivity problem"""
 
 
 class DLRMapError(Exception):
@@ -233,8 +229,7 @@ class DLRLookup:
     @defer.inlineCallbacks
     def forward_outcome(self, msgid, level, message_state='', command_status='', err='',
                         id_smsc='', sub='', dlvrd='', submit_date='', done_date='',
-                        connector='', will_be_retried=False, discard_reason=None, accepted_segments=None,
-                        delivery=None):
+                        connector='', discard_reason=None, accepted_segments=None, delivery=None):
         if not self.config.dlr_forward_queue:
             return
 
@@ -257,7 +252,6 @@ class DLRLookup:
             'submit_date': submit_date,
             'done_date': done_date,
             'connector': connector,
-            'will_be_retried': will_be_retried,
             'discard_reason': discard_reason,
             'accepted_segments': accepted_segments,
         }
@@ -278,20 +272,12 @@ class DLRLookup:
         self.forward_failures[identity] = failures + 1
         return self.rejectAndRequeueMessage(message, delay=backoff(self.config.dlr_lookup_retry_delay, failures))
 
-    @defer.inlineCallbacks
-    def retryOrParkLookup(self, message, error):
+    def requeueUnansweredLookup(self, message, error):
+        """Redis did not answer, so nothing is known about the map and none of dlr_lookup_max_retries is used up."""
         msgid = message.content.properties['message-id']
-        if msgid in self.lookup_retrials and self.lookup_retrials[msgid] < self.config.dlr_lookup_max_retries:
-            self.log.error('[msgid:%s] (retrials: %s/%s) RedisError: %s', msgid, self.lookup_retrials[msgid],
-                           self.config.dlr_lookup_max_retries, error)
-            yield self.rejectAndRequeueMessage(message)
-            return
-        parked = PARKED_QUEUE % message.routing_key
-        yield self.amqpBroker.named_queue_declare(queue=parked, durable=True)
-        yield self.amqpBroker.publish_confirmed(exchange='', routing_key=parked, content=Content(
-            message.content.body, properties=dict(message.content.properties, **{'delivery-mode': 2})))
-        self.log.critical('[msgid:%s] parked on %s after its lookups failed: %s', msgid, parked, error)
-        yield self.ackMessage(message)
+        self.log.error('[msgid:%s] RedisError (requeuing): %s', msgid, error)
+        self.lookup_retrials.pop(msgid, None)
+        return self.rejectAndRequeueMessage(message)
 
     @defer.inlineCallbacks
     def discard_dlr_callback(self, message):
@@ -444,8 +430,8 @@ class DLRLookup:
         except DLRMapError as e:
             self.log.error('[msgid:%s] DLR Content: %s', msgid, e)
             yield self.rejectMessage(message)
-        except (RedisError, ConnectionError) as e:
-            yield self.retryOrParkLookup(message, e)
+        except RedisError as e:
+            yield self.requeueUnansweredLookup(message, e)
         except DLRMapNotFound as e:
             self.log.debug('[msgid:%s] DLRMapNotFound: %s', msgid, e)
             yield self.rejectMessage(message)
@@ -583,8 +569,8 @@ class DLRLookup:
         except DLRMapError as e:
             self.log.error('[msgid:%s] DLRMapError: %s', msgid, e)
             yield self.rejectMessage(message)
-        except (RedisError, ConnectionError) as e:
-            yield self.retryOrParkLookup(message, e)
+        except RedisError as e:
+            yield self.requeueUnansweredLookup(message, e)
         except DLRMapNotFound as e:
             if msgid in self.lookup_retrials and self.lookup_retrials[msgid] < self.config.dlr_lookup_max_retries:
                 self.log.error('[msgid:%s] (retrials: %s/%s) DLRMapNotFound: %s', msgid, self.lookup_retrials[msgid],

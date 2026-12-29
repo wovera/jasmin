@@ -4,16 +4,11 @@ import re
 
 from twisted.web.resource import Resource
 
-from jasmin.protocols.smpp.operations import SMPPOperationFactory, count_pdus
+from jasmin.protocols.smpp.operations import MAX_CONCATENATED_SEGMENTS, SMPPOperationFactory, count_pdus
 from jasmin.protocols.http.errors import (UrlArgsValidationError, ERROR_CODE_HEADER, HttpApiError,
                                           ServerError)
 from jasmin.protocols.http.validation import UrlArgsValidator
 from jasmin.protocols.http.endpoints import authenticate_user, encode_short_message
-
-# TS 23.040 9.2.3.24.1 gives the concatenation header a single octet for the total-parts field, so no message can
-# be sent as more than 255 segments. Counting up to that ceiling rather than to the connector's configured cap
-# answers what a body costs even when it is too long to submit, which is what a caller asks before deciding.
-MAX_CONCATENATED_SEGMENTS = 255
 
 
 class Segments(Resource):
@@ -26,6 +21,7 @@ class Segments(Resource):
         self.stats = stats
         self.log = log
 
+        # Not the configured cap: a caller asks what a body costs even when it is too long to submit.
         self.opFactory = SMPPOperationFactory(long_content_max_parts=MAX_CONCATENATED_SEGMENTS,
                                               long_content_split=HTTPApiConfig.long_content_split)
 

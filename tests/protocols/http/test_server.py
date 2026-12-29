@@ -319,7 +319,7 @@ class SendTestCases(HTTPApiTestCases):
 
         self.assertEqual(1, len(submitted))
         validity_period = submitted[0].params['validity_period']
-        self.assertEqual(0, validity_period.microsecond)
+        self.assertEqual(datetime(2026, 1, 1, 12, 1, 0), validity_period)
         # The consequence, not just the field: the encoder accepts it where the untruncated instant would raise.
         smpp_time.unparse_absolute_time(validity_period)
         self.assertRaises(ValueError, smpp_time.unparse_absolute_time, rejectingInstant)
@@ -732,20 +732,17 @@ class RateSourceAddrTestCases(HTTPApiTestCases):
 
 
 class RateSegmentationTestCases(HTTPApiTestCases):
-    """It never applied the GSM 03.38 conversion, so it counted segments over raw UTF-8 bytes and could quote a
-    different number of segments than the send it is quoting for."""
+    """A quote counts the bytes the send it quotes for puts on the wire."""
 
     @defer.inlineCallbacks
-    def test_segments_are_counted_over_gsm_not_raw_utf8(self):
-        # 160 septets in GSM 03.38, but 320 bytes as UTF-8, which would be counted as more than one segment.
+    def test_a_character_coding_0_cannot_carry_is_not_priced(self):
         response = yield self.web.get(b"rate", {b'username': 'nathalie',
                                                 b'password': b'correct',
                                                 b'to': b'06155423',
                                                 b'coding': b'0',
-                                                b'content': 'é' * 160})
+                                                b'content': 'café'})
 
-        self.assertEqual(response.responseCode, 200)
-        self.assertEqual(json.loads(response.value())['submit_sm_count'], 1)
+        self.assertEqual(response.responseCode, 400)
 
 
 class SegmentsTestCases(HTTPApiTestCases):
@@ -770,15 +767,13 @@ class SegmentsTestCases(HTTPApiTestCases):
         self.assertEqual(json.loads(response.value())['submit_sm_count'], 1)
 
     @defer.inlineCallbacks
-    def test_segments_are_counted_over_gsm_not_raw_utf8(self):
-        # 160 septets in GSM 03.38, but 320 bytes as UTF-8, which would be counted as more than one segment.
+    def test_a_character_coding_0_cannot_carry_is_not_counted(self):
         response = yield self.web.post(b"segments", {b'username': 'nathalie',
                                                      b'password': b'correct',
                                                      b'coding': b'0',
-                                                     b'content': 'é' * 160})
+                                                     b'content': 'café'})
 
-        self.assertEqual(response.responseCode, 200)
-        self.assertEqual(json.loads(response.value())['submit_sm_count'], 1)
+        self.assertEqual(response.responseCode, 400)
 
     @defer.inlineCallbacks
     def test_ucs2_is_counted_over_the_hex_content_code_units(self):

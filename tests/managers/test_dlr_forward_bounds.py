@@ -3,6 +3,7 @@ from unittest.mock import Mock, call
 
 from twisted.internet import defer, task
 from twisted.trial.unittest import TestCase
+from txredisapi import ConnectionError, ResponseError
 
 from jasmin.managers import dlr as dlr_module
 from jasmin.managers.configs import DLRLookupConfig
@@ -130,7 +131,7 @@ class ForwardRetryTestCase(DLRLookupFixture, TestCase):
 
     @defer.inlineCallbacks
     def test_a_receipt_failing_only_its_lookup_has_no_forward_failure_counted(self):
-        self.redis.hgetall = Mock(return_value=defer.fail(dlr_module.ConnectionError('redis down')))
+        self.redis.hgetall = Mock(return_value=defer.fail(ConnectionError('redis down')))
         message = self._receipt()
 
         yield self._redeliver(message, 1)
@@ -138,33 +139,31 @@ class ForwardRetryTestCase(DLRLookupFixture, TestCase):
         self.assertEqual(self.lookup.forward_failures, {})
 
     @defer.inlineCallbacks
-    def _exhaust_lookups(self, message):
-        self.redis.hgetall = Mock(side_effect=lambda key: defer.fail(dlr_module.ConnectionError('redis down')))
-        yield self._redeliver(message, self.lookup.config.dlr_lookup_max_retries - 1)
-        message.channel.basic_ack.assert_not_called()
+    def _outlast_an_outage(self, message, error):
+        self.redis.hgetall = Mock(side_effect=lambda key: defer.fail(error))
+        yield self._redeliver(message, self.lookup.config.dlr_lookup_max_retries + 3)
+
+    @defer.inlineCallbacks
+    def test_a_lookup_redis_cannot_answer_is_retried_until_it_can(self):
+        for error in (ConnectionError('redis down'), ResponseError('LOADING Redis is loading the dataset in memory')):
+            for message in (self._receipt(), self._acceptance(smpp_msgid=b'7')):
+                yield self._outlast_an_outage(message, error)
+                yield self._deliver(message)
+
+                message.channel.basic_ack.assert_not_called()
+                message.channel.basic_reject.assert_not_called()
+                self.assertEqual(self._forwarded_to(), [])
+                self.assertEqual(len(self.lookup.requeue_timers), 1)
+                self.lookup.clearRequeueTimers()
+
+    @defer.inlineCallbacks
+    def test_an_outage_uses_up_none_of_the_lookups_a_receipt_gets_for_its_map(self):
+        message = self._receipt()
+        yield self._outlast_an_outage(message, ConnectionError('redis down'))
+        self.redis.hgetall = Mock(side_effect=lambda key: defer.succeed({}))
+
         yield self._deliver(message)
 
-    @defer.inlineCallbacks
-    def test_a_receipt_whose_lookups_are_exhausted_is_parked_whole_then_acked(self):
-        for message in (self._receipt(), self._acceptance(smpp_msgid=b'7')):
-            yield self._exhaust_lookups(message)
-
-            parked = self.lookup.amqpBroker.publish_confirmed.call_args.kwargs
-            self.assertEqual(parked['routing_key'], '%s.parked' % message.routing_key)
-            self.assertEqual(parked['content'].body, message.content.body)
-            self.assertEqual(parked['content'].properties['headers'], message.content.properties['headers'])
-            self.assertEqual(parked['content'].properties['delivery-mode'], 2)
-            message.channel.basic_ack.assert_called_once_with(delivery_tag=message.delivery_tag)
-            message.channel.basic_reject.assert_not_called()
-
-    @defer.inlineCallbacks
-    def test_a_receipt_that_cannot_be_parked_after_its_lookups_is_kept_not_dropped(self):
-        self._fail('dlr.deliver_sm.parked')
-        message = self._receipt()
-
-        yield self._exhaust_lookups(message)
-
-        message.channel.basic_ack.assert_not_called()
         message.channel.basic_reject.assert_not_called()
         self.assertEqual(len(self.lookup.requeue_timers), 1)
         self.lookup.clearRequeueTimers()

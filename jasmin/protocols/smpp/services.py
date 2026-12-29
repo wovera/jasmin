@@ -1,5 +1,6 @@
 from jasmin.tools.logs import configure_logger
 from jasmin.protocols.smpp.factory import SMPPClientFactory
+from smpp.pdu.error import SMPPSessionInitTimoutError
 from twisted.application import service
 from .configs import SMPPClientServiceConfig
 
@@ -36,4 +37,6 @@ class SMPPClientService(service.Service):
 
     def _startServiceErr(self, reason):
         self.log.info('Service starting failed with reason: %s', reason)
-        self.stopService()
+        # An unanswered bind drops the connection, which the factory then reconnects by itself.
+        if not (reason.check(SMPPSessionInitTimoutError) and self.SMPPClientConfig.reconnectOnConnectionLoss):
+            self.stopService()

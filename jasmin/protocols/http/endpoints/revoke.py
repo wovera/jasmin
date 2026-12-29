@@ -6,7 +6,7 @@ from twisted.web.resource import Resource
 from twisted.web.server import NOT_DONE_YET
 
 from jasmin.protocols.http.validation import UrlArgsValidator
-from jasmin.protocols.http.errors import HttpApiError, UrlArgsValidationError, ServerError, ERROR_CODE_HEADER
+from jasmin.protocols.http.errors import HttpApiError, ServerError, ERROR_CODE_HEADER
 from jasmin.protocols.http.endpoints import TAG_PATTERN, authenticate_user
 
 
@@ -35,12 +35,9 @@ class Revoke(Resource):
         try:
             fields = {b'username': {'optional': False, 'pattern': re.compile(rb'^.{1,16}$')},
                       b'password': {'optional': False, 'pattern': re.compile(rb'^.{1,16}$')},
-                      b'batch': {'optional': True, 'pattern': TAG_PATTERN},
-                      b'account': {'optional': True, 'pattern': TAG_PATTERN},
+                      b'batch': {'optional': False, 'pattern': TAG_PATTERN},
                       b'ttl': {'optional': False, 'pattern': re.compile(rb'^[1-9][0-9]{0,7}$')}}
             UrlArgsValidator(request, fields).validate()
-            if b'batch' not in request.args and b'account' not in request.args:
-                raise UrlArgsValidationError('A batch or an account is required')
 
             user = authenticate_user(
                 request.args[b'username'][0],
@@ -52,11 +49,8 @@ class Revoke(Resource):
             user.getCnxStatus().httpapi['last_activity_at'] = datetime.now()
 
             ttl = int(request.args[b'ttl'][0])
-            for scope in ('batch', 'account'):
-                if scope.encode() in request.args:
-                    tag = request.args[scope.encode()][0].decode()
-                    yield self.SMPPClientManagerPB.redisClient.set(
-                        'revoked:%s:%s' % (scope, tag), '1', expire=ttl)
+            yield self.SMPPClientManagerPB.redisClient.set(
+                'revoked:batch:%s' % request.args[b'batch'][0].decode(), '1', expire=ttl)
 
             self.stats.inc('success_count')
             response = {'return': 'Success', 'status': 200}

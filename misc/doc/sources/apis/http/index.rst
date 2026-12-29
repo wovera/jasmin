@@ -70,7 +70,7 @@ When calling Jasmin's URL from an application, the below parameters must be pass
      - 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13 or 14
      - 1
      - Optional
-     - Sets the Data Coding Scheme bits, default is 0, accepts values all allowed values in SMPP protocol [1]_
+     - Sets the Data Coding Scheme bits, default is 0, accepts values all allowed values in SMPP protocol [1]_. Coding 0 refuses, with a 400, content that holds anything but LF, CR and printable ASCII, or that holds a backtick
    * - **username**
      - Text (30 char. max)
      - jasmin_user
@@ -93,14 +93,14 @@ When calling Jasmin's URL from an application, the below parameters must be pass
      - Specifies  the  scheduled delivery time at which the message delivery should be first attempted, default is value is None (message will take SMSC's default). Supports Absolute and Relative Times per SMPP v3.4 Issue 1.2
    * - **validity-period**
      - Integer
-     - 1440
+     - 86400
      - Optional
-     - Message validity (minutes) to be passed to SMSC, default is value is None (message will take SMSC's default)
+     - Message validity (seconds) to be passed to SMSC, default is value is None (message will take SMSC's default)
    * - **dlr**
      - yes or no
      - yes
      - Optional
-     - Default is no (no DLR will be tracked)
+     - Default is no (no DLR will be tracked). A long message gets one level-2 receipt per segment
    * - **dlr-url**
      - HTTP(s) URL
      - http://host/dlr.php
@@ -201,7 +201,7 @@ Otherwise, an error is returned:
 Examples
 ========
 
-Here is an example of how to send simple GSM 03.38 messages:
+Here is an example of how to send plain text messages:
 
 .. literalinclude:: example_send_gsm0338.py
    :language: python
@@ -240,7 +240,7 @@ The **jasmin.cfg** file *(INI format, located in /etc/jasmin)* contain a section
    bind          = 0.0.0.0
    port          = 1401
 
-   long_content_max_parts = 5
+   long_content_max_parts = 255
    # Splitting long content can be made through SAR options or UDH
    # Possible values are: sar and udh
    long_content_split = udh
@@ -265,7 +265,7 @@ The **jasmin.cfg** file *(INI format, located in /etc/jasmin)* contain a section
      - 1401
      - The binding TCP port.
    * - long_content_max_parts
-     - 5
+     - 255
      - If the message to be sent is to be split into several parts. This is the maximum number of individual SMS-MT messages that can be used.
    * - long_content_split
      - udh
@@ -823,7 +823,7 @@ HTTP request parameters
      - 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13 or 14
      - 1
      - Optional
-     - Sets the Data Coding Scheme bits, default is 0, accepts values all allowed values in SMPP protocol [1]_
+     - Sets the Data Coding Scheme bits, default is 0, accepts values all allowed values in SMPP protocol [1]_. Coding 0 refuses, with a 400, content that holds anything but LF, CR and printable ASCII, or that holds a backtick
    * - **username**
      - Text (30 char. max)
      - jasmin_user

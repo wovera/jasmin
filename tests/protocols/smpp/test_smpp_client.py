@@ -14,14 +14,17 @@ from twisted.trial.unittest import TestCase
 from jasmin.managers.listeners import segment_smpp_msgids
 from jasmin.protocols.smpp.configs import SMPPClientConfig
 from jasmin.protocols.smpp.factory import SMPPClientFactory
-from jasmin.protocols.smpp.operations import SMPPOperationFactory, LongMessageExceedsMaxPartsError
+from jasmin.protocols.smpp.operations import (SMPPOperationFactory, LongMessageExceedsMaxPartsError,
+                                             TWO_PLACE_CHARACTERS)
 from jasmin.protocols.smpp.protocol import *
 from jasmin.protocols.smpp.stats import SMPPClientStatsCollector
 from tests.protocols.smpp.smsc_simulator import *
-from tests.encoding.codepages import GSM0338, ISO_8859
+from tests.encoding.codepages import ISO_8859
 from smpp.pdu.error import *
 from smpp.pdu.operations import *
 from smpp.pdu.pdu_types import CommandStatus
+
+ONE_PLACE_CHARACTERS = [chr(code).encode() for code in range(0x20, 0x7f) if chr(code) not in TWO_PLACE_CHARACTERS]
 
 
 @defer.inlineCallbacks
@@ -614,7 +617,7 @@ class LongSubmitSmUsingSARTestCase(LongSubmitSmWithSARTestCase):
 
         # Generate 10000 submit_sms
         for _ in range(10000):
-            content = self.composeMessage(GSM0338, 765)  # 765 = 153 * 5
+            content = self.composeMessage(ONE_PLACE_CHARACTERS, 765)  # 765 = 153 * 5
             SubmitSmPDU = self.opFactory.SubmitSM(
                 source_addr=self.source_addr,
                 destination_addr=self.destination_addr,
@@ -631,7 +634,7 @@ class LongSubmitSmUsingSARTestCase(LongSubmitSmWithSARTestCase):
         self.prepareMocks(smpp)
 
         # Send submit_sm
-        content = self.composeMessage(GSM0338, 612)  # 612 = 153 * 4
+        content = self.composeMessage(ONE_PLACE_CHARACTERS, 612)  # 612 = 153 * 4
         SubmitSmPDU = self.opFactory.SubmitSM(
             source_addr=self.source_addr,
             destination_addr=self.destination_addr,
@@ -656,7 +659,7 @@ class LongSubmitSmUsingSARTestCase(LongSubmitSmWithSARTestCase):
         self.prepareMocks(smpp)
 
         # Send submit_sm
-        content = self.composeMessage(GSM0338, 1530)  # 1530 = 153 * 10
+        content = self.composeMessage(ONE_PLACE_CHARACTERS, 1530)  # 1530 = 153 * 10
         self.assertRaises(
             LongMessageExceedsMaxPartsError,
             self.opFactory.SubmitSM,
@@ -798,7 +801,7 @@ class LongSubmitSmUsingUDHTestCase(LongSubmitSmWithUDHTestCase):
 
         # Generate 10000 submit_sms
         for _ in range(10000):
-            content = self.composeMessage(GSM0338, 765)  # 765 = 153 * 5
+            content = self.composeMessage(ONE_PLACE_CHARACTERS, 765)  # 765 = 153 * 5
             SubmitSmPDU = self.opFactory.SubmitSM(
                 source_addr=self.source_addr,
                 destination_addr=self.destination_addr,
@@ -815,7 +818,7 @@ class LongSubmitSmUsingUDHTestCase(LongSubmitSmWithUDHTestCase):
         self.prepareMocks(smpp)
 
         # Send submit_sm
-        content = self.composeMessage(GSM0338, 765)  # 765 = 153 * 5
+        content = self.composeMessage(ONE_PLACE_CHARACTERS, 765)  # 765 = 153 * 5
         SubmitSmPDU = self.opFactory.SubmitSM(
             source_addr=self.source_addr,
             destination_addr=self.destination_addr,
@@ -840,7 +843,7 @@ class LongSubmitSmUsingUDHTestCase(LongSubmitSmWithUDHTestCase):
         self.prepareMocks(smpp)
 
         # Send submit_sm
-        content = self.composeMessage(GSM0338, 1530)  # 1530 = 153 * 10
+        content = self.composeMessage(ONE_PLACE_CHARACTERS, 1530)  # 1530 = 153 * 10
         self.assertRaises(
             LongMessageExceedsMaxPartsError,
             self.opFactory.SubmitSM,
@@ -990,7 +993,7 @@ class VeryLongSubmitSmUsingSARTestCase(LongSubmitSmWithSARTestCase):
         self.prepareMocks(smpp)
 
         # Send submit_sm
-        content = self.composeMessage(GSM0338, 1224)  # 1224 = 153 * 8
+        content = self.composeMessage(ONE_PLACE_CHARACTERS, 1224)  # 1224 = 153 * 8
         SubmitSmPDU = self.opFactory.SubmitSM(
             source_addr=self.source_addr,
             destination_addr=self.destination_addr,
@@ -1015,7 +1018,7 @@ class VeryLongSubmitSmUsingSARTestCase(LongSubmitSmWithSARTestCase):
         self.prepareMocks(smpp)
 
         # Send submit_sm
-        content = self.composeMessage(GSM0338, 1530)  # 1530 = 153 * 10
+        content = self.composeMessage(ONE_PLACE_CHARACTERS, 1530)  # 1530 = 153 * 10
         self.assertRaises(
             LongMessageExceedsMaxPartsError,
             self.opFactory.SubmitSM,
@@ -1165,7 +1168,7 @@ class VeryLongSubmitSmUsingUDHTestCase(LongSubmitSmWithUDHTestCase):
         self.prepareMocks(smpp)
 
         # Send submit_sm
-        content = self.composeMessage(GSM0338, 1224)  # 1224 = 153 * 8
+        content = self.composeMessage(ONE_PLACE_CHARACTERS, 1224)  # 1224 = 153 * 8
         SubmitSmPDU = self.opFactory.SubmitSM(
             source_addr=self.source_addr,
             destination_addr=self.destination_addr,
@@ -1190,7 +1193,7 @@ class VeryLongSubmitSmUsingUDHTestCase(LongSubmitSmWithUDHTestCase):
         self.prepareMocks(smpp)
 
         # Send submit_sm
-        content = self.composeMessage(GSM0338, 1530)  # 1530 = 153 * 10
+        content = self.composeMessage(ONE_PLACE_CHARACTERS, 1530)  # 1530 = 153 * 10
         self.assertRaises(
             LongMessageExceedsMaxPartsError,
             self.opFactory.SubmitSM,

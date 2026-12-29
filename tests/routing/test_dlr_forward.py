@@ -90,7 +90,6 @@ class DlrForwardQueueTestCases(RouterPBProxy, HappySMSCTestCase, SubmitSmTestCas
         self.assertEqual(level1['msgid'], msgId)
         self.assertEqual(level1['command_status'], 'ESME_ROK')
         self.assertTrue(level1['id_smsc'])  # Message.Id → SMSC id bound at accept
-        self.assertFalse(level1['will_be_retried'])
         self.assertIsNone(level1['discard_reason'])
         self.assertEqual(level1['connector'], self.c1.cid)
         self.assertEqual(self.sent_connector, self.c1.cid)

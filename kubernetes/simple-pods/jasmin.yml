@@ -230,7 +230,6 @@ data:
     
       [sm-listener]
       publish_submit_sm_resp = False
-      submit_max_age_smppc_not_ready = 30
       
       [deliversm-thrower]
       http_timeout = 10
