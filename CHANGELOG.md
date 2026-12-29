@@ -1,8 +1,7 @@
 # Changelog
 
-Notable changes in Wovera's fork of Jasmin, relative to upstream `github.com/jookies/jasmin`. This records
-*what* changed; the design rationale and validation live in Wovera's internal engineering docs. General
-bug-fixes here are offered upstream where practical. See [`WOVERA.md`](WOVERA.md) for the fork's scope.
+Notable changes in Wovera's fork of Jasmin, relative to upstream `github.com/jookies/jasmin`. See
+[`WOVERA.md`](WOVERA.md) for the fork's scope.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/). This fork is not versioned against
 upstream releases, so changes are listed under an open **Unreleased** section, grouped by the date each landed
@@ -42,6 +41,26 @@ on the fork mainline (newest first).
   `SM_LISTENER_LOG_PRIVACY`, `DLR_LOG_PRIVACY`, `HTTP_API_LOG_PRIVACY` or `BILLING_FEATURE` to override.
 - **Removed — the `account` scope of `/revoke` and `tag_account` on `/send`.** `/revoke` takes a `batch`.
 - **Removed — `will_be_retried` in a forwarded outcome.** It was always false.
+- **Removed — the `idem:<msgid>` claim.** `/send` queues every submit it accepts, a repeated `msgid` included, instead of
+  replaying the first acceptance, so a caller repeats a `msgid` only after an answer that says it was not queued. The
+  wire claim still sends a `msgid` once. `Jasmin-Connector` names the connector the submit was routed to.
+- **Changed — a submit that asks for a receipt is refused while Redis is not connected**, with `503
+  submit_not_confirmed`; without a `msgid` it was queued with no receipt map. `perspective_submit_sm` asks for no
+  receipt by default (`dlr_level=0`).
+- **Fixed — a lost connection fails its unanswered submits at once** (`in_doubt`) instead of after the response timeout,
+  which held the connector's only prefetch slot on the next session.
+- **Fixed — a connector stopped while the AMQP connection was lost can be started again.** A reconnect reopens every
+  connector's channel, not only the running ones, takes turns with the changes of the control endpoint, and leaves a
+  channel opened since the reconnect alone.
+- **Fixed — a consumer slow to subscribe after an AMQP reconnect no longer delays the others.** Channel-ready callbacks
+  run side by side instead of one after another. The submit channel takes a submit only once it has declared its exchange
+  and turned confirms on.
+- **Fixed — the submit channel is opened once on the first AMQP connection** instead of twice.
+- **Fixed — stopping a connector abandons a connection still being made** instead of letting it bind after the stop.
+- **Fixed — a failed reconnection is logged** instead of left as an unhandled error.
+- **Fixed — each delivery of a submit has its own requeue timer.** Settling one delivery cancelled the timer of another
+  of the same `msgid`, which then held the connector's only prefetch slot. A timer is forgotten once it has fired, and
+  with the AMQP channel its delivery came on.
 - **Fixed — a bind lost just before a submit was sent requeues it** with its wire claim released, instead of discarding
   it.
 - **Fixed — a `submit_sm_resp` that cannot be processed settles its submit.** It is discarded `in_doubt`; it stayed
@@ -50,9 +69,11 @@ on the fork mainline (newest first).
 - **Fixed — stopping a connector whose wire claim release was being retried** raised `TypeError`.
 - **Changed — `validity-period` is in seconds** instead of minutes on `/send`, so a caller can name the moment a message
   stops being worth sending instead of rounding it to the next minute.
-- **Fixed — a receipt no longer has to wait for the whole long submit.** Each accepted segment's SMSC id is mapped as
-  soon as its `submit_sm_resp` arrives; a receipt that beat the last segment's answer by more than the lookup's retry
-  window was dropped.
+- **Fixed — a receipt no longer has to wait for its submit's outcome.** Each accepted SMSC id is mapped as soon as its
+  `submit_sm_resp` arrives, for a single submit and for every segment of a long one; a receipt that beat the outcome by
+  more than the lookup's retry window was dropped.
+- **Changed — a `deliver_sm` that could not be processed is answered `ESME_RX_T_APPN`** instead of
+  `ESME_RUNKNOWNERR`, so the SMSC may send it again.
 - **Fixed — a `generic_nack` of one segment no longer refuses the whole long message.** With other segments already sent
   and unanswered, the message is discarded `in_doubt` instead of `exception`.
 
@@ -77,6 +98,10 @@ on the fork mainline (newest first).
   bounded by the new `log_backup_count` option (default 7). Under `log_privacy`, the `from` and `to` numbers are masked
   in SMS-MT and SMS-MO lines too, and request arguments (which carry the password) are never logged. `AccessLogSite`
   sends the HTTP access log through the same setup without the query string.
+
+### 2026-10-11
+
+- **Added — an `express` lane on `/send`**, ahead of `transactional`.
 
 ### 2026-10-05
 
@@ -284,6 +309,31 @@ on the fork mainline (newest first).
   before cancelling the submit queue consumer and before deleting the queue when the service was already
   stopped, which is always the case when `connector_remove` calls it, so a removed connector left its consumer
   attached.
+
+### 2026-09-13
+
+- **Added — `GET /status`** answers each connector's session state, learned throughput, queue depth and the age of its
+  oldest waiting message.
+- **Added — a `lane` on `/send`** picks the AMQP priority, so a `bulk` backlog cannot delay a `transactional` send in
+  the same queue. The PDU's `priority_flag` is clamped to the connector's `priority_flag_max` (default 0).
+- **Added — `POST /revoke`** marks a batch, and the listener discards its waiting submits before the wire. A Redis error
+  sends the submit: revoking is a courtesy stop, not a guarantee.
+- **Added — `RandomRoundrobin` picks the bound connector with the shortest queue**, because a random spread does not know
+  one bind is already backlogged.
+- **Added — the send rate is learned from the SMSC.** On a connector with a throughput, `ESME_RTHROTTLED` halves the rate
+  and requeues at once, and the rate climbs back to the configured ceiling. `ESME_RMSGQFUL` means a full store, not a
+  rate, so it keeps its retrial delay.
+- **Fixed — throughput counts PDUs, not messages.** A long message slept once and sent every segment, so the wire rate
+  was the ceiling times the segments.
+
+### 2026-08-18
+
+- **Added — `/segments` answers the segment count without a send.** It counts up to 255 segments whatever
+  `long_content_max_parts` is, so it answers for a message too long to send.
+
+### 2026-08-17
+
+- **Added — a `Jasmin-Segment-Count` header on `/send`** with the number of segments the message takes.
 
 ### 2026-08-07
 

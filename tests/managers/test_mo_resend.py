@@ -42,10 +42,10 @@ class MoIngressTestCase(ListenerFixture, TestCase):
         self.assertEqual(forwarded.properties['delivery-mode'], 2)
 
     @defer.inlineCallbacks
-    def test_an_mo_the_broker_did_not_confirm_is_not_acknowledged(self):
+    def test_an_mo_the_broker_did_not_confirm_is_asked_for_again(self):
         self.broker.publish_confirmed = Mock(return_value=defer.fail(IOError('AMQP Client is not connected')))
 
         response = yield self._deliver()
 
-        self.assertEqual(response.status, CommandStatus.ESME_RUNKNOWNERR)
+        self.assertEqual(response.status, CommandStatus.ESME_RX_T_APPN)
         self.broker.publish.assert_not_called()

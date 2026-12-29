@@ -11,6 +11,7 @@ from twisted.internet import defer, task
 from twisted.trial.unittest import TestCase
 
 from jasmin.managers import listeners as listeners_module
+from jasmin.managers.dlr import queue_msgid_key
 from jasmin.managers.listeners import reactor as listener_reactor
 from jasmin.managers.listeners import OUTCOME_KEY, OUTCOME_PUBLISH_MAX_ATTEMPTS, WIRE_CLAIM_KEY
 from jasmin.protocols.smpp.configs import SMPPClientConfig
@@ -225,6 +226,49 @@ class WireClaimTestCase(WireClaimFixture, TestCase):
         listener.rejectAndRequeueMessage.assert_called_once()
 
     @defer.inlineCallbacks
+    def test_a_held_submit_leaves_no_timer_once_it_is_put_back(self):
+        listener, _ = self._listener('wire-claim')
+        clock = task.Clock()
+        self.patch(listeners_module, 'reactor', clock)
+        message = self._submit()
+
+        yield listener.rejectAndRequeueMessage(message)
+        listener.requeueHeldMessages()
+        clock.advance(0)
+
+        message.channel.basic_reject.assert_called_once_with(delivery_tag=message.delivery_tag, requeue=1)
+        self.assertEqual(listener.rejectTimers, {})
+
+    @defer.inlineCallbacks
+    def test_settling_one_delivery_leaves_another_of_the_same_submit_held(self):
+        listener, _ = self._listener('wire-claim')
+        clock = task.Clock()
+        self.patch(listeners_module, 'reactor', clock)
+        earlier, later = self._submit(), self._submit()
+        listener.in_flight.update([earlier, later])
+
+        yield listener.rejectAndRequeueMessage(later)
+        yield listener.rejectAndRequeueMessage(earlier, delay=False)
+        self.assertEqual(listener.in_flight, {later})
+        listener.requeueHeldMessages()
+        clock.advance(0)
+
+        later.channel.basic_reject.assert_called_once_with(delivery_tag=later.delivery_tag, requeue=1)
+
+    @defer.inlineCallbacks
+    def test_forgotten_deliveries_are_never_settled(self):
+        listener, _ = self._listener('wire-claim')
+        clock = task.Clock()
+        self.patch(listeners_module, 'reactor', clock)
+        message = self._submit()
+        listener.in_flight.add(message)
+        yield listener.rejectAndRequeueMessage(message)
+
+        listener.forgetDeliveries()
+
+        self.assertEqual((listener.in_flight, listener.rejectTimers, clock.getDelayedCalls()), (set(), {}, []))
+
+    @defer.inlineCallbacks
     def test_a_bind_lost_while_the_submit_was_paced_requeues_it_with_its_claim_released(self):
         listener, broker = self._bound_listener()
         listener.SMPPClientFactory.smpp.isBound = Mock(side_effect=[True, False])
@@ -427,6 +471,19 @@ class OutcomeHandoffTestCase(WireClaimFixture, TestCase):
         listener.ackMessage.assert_called_once_with(message)
 
     @defer.inlineCallbacks
+    def test_an_accepted_submit_is_findable_by_its_receipt_although_its_outcome_was_never_confirmed(self):
+        listener, broker, message = self._accepting_listener()
+        submitted, accepted = 'dlr:%s' % self.msgid, queue_msgid_key('', '1')
+        self.addCleanup(self.redis.delete, [submitted, accepted])
+        yield self.redis.hmset(submitted, {'sc': 'httpapi', 'expiry': 60})
+        broker.publish_confirmed = Mock(return_value=defer.fail(IOError('AMQP Client is not connected')))
+
+        yield listener.submit_sm_callback(message)
+
+        self.assertEqual((yield self.redis.hget(accepted, 'msgid')), self.msgid)
+        self.assertGreater((yield self.redis.ttl(accepted)), 0)
+
+    @defer.inlineCallbacks
     def test_a_settled_redelivery_leaves_no_retry_tracking(self):
         listener, _ = self._bound_listener()
         yield self.redis.set(WIRE_CLAIM_KEY % self.msgid, 'wire-claim')
@@ -435,6 +492,7 @@ class OutcomeHandoffTestCase(WireClaimFixture, TestCase):
                 yield self.redis.delete(OUTCOME_KEY % self.msgid)
             else:
                 yield self.redis.set(OUTCOME_KEY % self.msgid, outcome)
+            listener.submit_retrials[self.msgid] = 1
             message = self._submit()
 
             yield listener.submit_sm_callback(message)

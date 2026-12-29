@@ -358,7 +358,6 @@ class Send(Resource):
             # The queue's expiry check reads this header, not the PDU, so omitting it leaves that check dead.
             # Read off the PDU so an interceptor that rewrote it cannot leave header and PDU disagreeing.
             expiration = routable.pdu.params.get('validity_period')
-            # the dedup path does an async Redis SETNX, so the submit no longer always resolves synchronously
             c = yield self.SMPPClientManagerPB.perspective_submit_sm(
                 uid=user.uid,
                 cid=routedConnector.cid,
@@ -373,8 +372,7 @@ class Send(Resource):
                 dlr_connector=routedConnector.cid,
                 msgid=client_msgid,
                 tags={'batch': updated_request.args[b'tag_batch'][0].decode()}
-                if b'tag_batch' in updated_request.args else None,
-                answer_connector=True)
+                if b'tag_batch' in updated_request.args else None)
 
             # a falsy or Failure result must never render as Success 200
             if not c or isinstance(c, Failure):
@@ -387,7 +385,7 @@ class Send(Resource):
                 self.stats.inc('success_count')
                 self.stats.set('last_success_at', datetime.now())
                 self.log.debug('SubmitSmPDU sent to [cid:%s], result = %s', routedConnector.cid, c)
-                response = {'return': c[0], 'status': 200, 'connector': c[1]}
+                response = {'return': c, 'status': 200}
         except HttpApiError as e:
             self.log.error("Error: %s", e)
             response = {'return': e.message, 'status': e.code, 'token': e.token}
@@ -403,8 +401,7 @@ class Send(Resource):
                 updated_request.setHeader(ERROR_CODE_HEADER, response['token'])
             if response['status'] == 200 and routedConnector is not None:
                 updated_request.setHeader(SEGMENT_COUNT_HEADER, str(count_pdus(routable.pdu)))
-                if response.get('connector') is not None:
-                    updated_request.setHeader(CONNECTOR_HEADER, response['connector'])
+                updated_request.setHeader(CONNECTOR_HEADER, routedConnector.cid)
 
             # Default return
             _return = 'Error "%s"' % response['return']

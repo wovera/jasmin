@@ -337,6 +337,25 @@ class ConnectorControlTestCase(RouterPBProxy, HappySMSCTestCase):
         self.assertEqual([connector['id'] for connector in self.clientManager_f.connectors].count('c-twice'), 1)
 
     @defer.inlineCallbacks
+    def test_channels_reopen_only_once_the_change_in_progress_is_over(self):
+        self.addCleanup(self.retire, 'c-reopen')
+        yield self.call('PUT', 'c-reopen', body=self.settings())
+        connector = self.clientManager_f.getConnector('c-reopen')
+        chan, stopped = connector['chan'], defer.Deferred()
+        self.patch(self.clientManager_f, 'perspective_connector_stop', lambda cid: stopped)
+        stopping = self.call('POST', 'c-reopen', 'stop')
+        yield waitFor(0.5)
+        yield chan.close()
+
+        reopened = self.clientManager_f.reopenConnectorChannels()
+        yield waitFor(0.5)
+        self.assertIs(connector['chan'], chan)
+
+        stopped.callback(True)
+        yield defer.gatherResults([stopping, reopened])
+        self.assertIsNot(connector['chan'], chan)
+
+    @defer.inlineCallbacks
     def test_the_first_submit_a_connector_takes_holds_off_a_stop(self):
         self.patch(control, 'SETTLE_TIMEOUT_SECONDS', 1)
         self.addCleanup(self.retire, 'c-first')

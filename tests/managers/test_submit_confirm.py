@@ -27,7 +27,6 @@ class SubmitConfirmTestCase(TestCase):
             'service': Mock(),
             'chan': Mock(),
             'consumer_tag': None,
-            'submit_sm_q': None,
             'sm_listener': sm_listener,
         })
         self.clock = task.Clock()
@@ -59,44 +58,18 @@ class SubmitConfirmTestCase(TestCase):
         self.assertEqual(manager.getConnector('confirm-probe')['sm_listener'].last_ready_count, 0)
 
     @defer.inlineCallbacks
-    def test_unconfirmed_publish_releases_the_idempotency_mark(self):
-        manager = self._manager()
-        manager.submit_chan.basic_publish = Mock(side_effect=UnroutableError([]))
-        manager.redisClient = Mock()
-        manager.redisClient.set = Mock(return_value=defer.succeed(True))
-        manager.redisClient.delete = Mock(return_value=defer.succeed(1))
-
-        result = yield manager.perspective_submit_sm(
-            uid='test-uid',
-            cid='confirm-probe',
-            SubmitSmPDU=self._pdu(),
-            submit_sm_bill=None,
-            pickled=False,
-            msgid='77777777-7777-7777-7777-777777777777')
-
-        self.assertIs(result, False)
-        manager.redisClient.delete.assert_called_once_with(
-            'idem:77777777-7777-7777-7777-777777777777')
-
-    @defer.inlineCallbacks
-    def test_a_publish_with_no_open_channel_is_refused_and_releases_the_idempotency_mark(self):
+    def test_a_publish_with_no_open_channel_is_refused(self):
         manager = self._manager()
         manager.submit_chan = None
-        manager.redisClient = Mock()
-        manager.redisClient.set = Mock(return_value=defer.succeed(True))
-        manager.redisClient.delete = Mock(return_value=defer.succeed(1))
 
         result = yield manager.perspective_submit_sm(
             uid='test-uid',
             cid='confirm-probe',
             SubmitSmPDU=self._pdu(),
             submit_sm_bill=None,
-            pickled=False,
-            msgid='88888888-8888-8888-8888-888888888888')
+            pickled=False)
 
         self.assertIs(result, False)
-        manager.redisClient.delete.assert_called_once_with(
-            'idem:88888888-8888-8888-8888-888888888888')
         self.assertEqual(manager.getConnector('confirm-probe')['sm_listener'].last_ready_count, 0)
 
     @defer.inlineCallbacks
@@ -118,25 +91,20 @@ class SubmitConfirmTestCase(TestCase):
         self.assertEqual(manager.submit_chan.basic_publish.call_count, 2)
 
     @defer.inlineCallbacks
-    def test_an_unanswered_submit_publication_aborts_the_connection_keeps_its_claim_and_frees_the_lock(self):
+    def test_an_unanswered_submit_publication_aborts_the_connection_and_frees_the_lock(self):
         manager = self._manager()
         manager.submit_chan.basic_publish = Mock(side_effect=[defer.Deferred(), defer.succeed(None)])
-        manager.redisClient = Mock()
-        manager.redisClient.set = Mock(return_value=defer.succeed(True))
-        manager.redisClient.delete = Mock(return_value=defer.succeed(1))
 
         stalled = manager.perspective_submit_sm(
             uid='test-uid',
             cid='confirm-probe',
             SubmitSmPDU=self._pdu(),
             submit_sm_bill=None,
-            pickled=False,
-            msgid='99999999-9999-9999-9999-999999999999')
+            pickled=False)
         self.clock.advance(factory_module.PUBLICATION_DEADLINE_SECONDS)
 
         yield self.assertFailure(stalled, SubmitInDoubtError)
         manager.amqpBroker.client.transport.abortConnection.assert_called_once_with()
-        manager.redisClient.delete.assert_not_called()
         result = yield manager.perspective_submit_sm(
             uid='test-uid',
             cid='confirm-probe',
@@ -181,6 +149,21 @@ class SubmitConfirmTestCase(TestCase):
         channels[0].confirm_delivery.assert_called_once()
         channels[1].confirm_delivery.assert_called_once()
         self.assertEqual(registered_callbacks, [manager.openSubmitChannel, manager.openSubmitChannel])
+
+    def test_the_submit_channel_takes_no_submit_before_its_exchange_and_confirms_are_ready(self):
+        manager = self._manager()
+        manager.submit_chan = None
+        declared, confirming = defer.Deferred(), defer.Deferred()
+        channel = Mock(exchange_declare=Mock(return_value=declared), confirm_delivery=Mock(return_value=confirming))
+        manager.amqpBroker.newChannel = Mock(return_value=defer.succeed(channel))
+
+        manager.openSubmitChannel()
+        channel.exchange_declare.assert_called_once_with(exchange='messaging', exchange_type='topic')
+        declared.callback(None)
+        self.assertIsNone(manager.submit_chan)
+        confirming.callback(None)
+
+        self.assertIs(manager.submit_chan, channel)
 
     @defer.inlineCallbacks
     def test_a_failed_first_open_still_leaves_the_reconnect_hook_registered(self):

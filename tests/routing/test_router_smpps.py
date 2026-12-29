@@ -193,6 +193,7 @@ class SubmitSmDeliveryTestCases(RouterPBProxy, SmppServerTestCases):
         # Bind and send a SMS MT through smpps interface
         self._bind_smpps(self.u1)
         self.smpps_proto.dataReceived(self.encoder.encode(self.SubmitSmPDU))
+        yield waitFor(0.5)
 
         # Assertions
         # smpps sent back a response ?
@@ -221,6 +222,7 @@ class SubmitSmDeliveryTestCases(RouterPBProxy, SmppServerTestCases):
         for i in range(count):
             self.smpps_proto.dataReceived(self.encoder.encode(SubmitSmPDU))
             SubmitSmPDU.seqNum += 1
+        yield waitFor(0.5)
 
         # Assertions
         # smpps sent back a response ?

@@ -349,7 +349,7 @@ class MoAssemblyTestCase(ListenerFixture, TestCase):
     def test_failed_assembly_returns_smpp_error_and_the_resend_assembles(self):
         self.broker.publish_confirmed.side_effect = RuntimeError('publication failed')
         response = yield self._deliver(self._part(3, b'last'))
-        self.assertEqual(response.status, CommandStatus.ESME_RUNKNOWNERR)
+        self.assertEqual(response.status, CommandStatus.ESME_RX_T_APPN)
         self.assertIsNone((yield self.redis.hget(self.key, 'claim')))
 
         self.broker.publish_confirmed.side_effect = None
@@ -371,7 +371,7 @@ class MoAssemblyTestCase(ListenerFixture, TestCase):
         self.broker.publish_confirmed.side_effect = publish
 
         response = yield self._deliver(self._part(3, b'last'))
-        self.assertEqual(response.status, CommandStatus.ESME_RUNKNOWNERR)
+        self.assertEqual(response.status, CommandStatus.ESME_RX_T_APPN)
         yield self._deliver(self._part(3, b'last'))
         for sequence, text in enumerate((b'new first ', b'new second ', b'new last'), start=1):
             yield self._deliver(self._part(sequence, text))

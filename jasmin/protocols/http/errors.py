@@ -77,12 +77,11 @@ class SubmitNotConfirmedError(HttpApiError):
 
 
 class SubmitInDoubtError(HttpApiError):
-    """Raised when the broker neither confirmed nor refused the submit publish: it may be queued, and a retry with
-    the same msgid replays this submit instead of queueing it again"""
+    """Raised when the broker neither confirmed nor refused the submit publish: it may be queued"""
 
     token = 'submit_in_doubt'
 
-    def __init__(self, message='Submit outcome unknown, retry with the same msgid'):
+    def __init__(self, message='Submit outcome unknown'):
         HttpApiError.__init__(self, 503, message)
 
 

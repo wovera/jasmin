@@ -83,6 +83,7 @@ class SMPPClientProtocol(twistedSMPPClientProtocol):
 
     def connectionLost(self, reason):
         twistedSMPPClientProtocol.connectionLost(self, reason)
+        self.cancelOutboundTransactions(SMPPClientError('Connection lost'))
 
         self.factory.stats.set('disconnected_at', datetime.now())
         self.factory.stats.inc('disconnected_count')

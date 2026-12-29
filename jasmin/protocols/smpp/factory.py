@@ -47,6 +47,7 @@ class SMPPClientFactory(ClientFactory):
     def __init__(self, config, msgHandler=None):
         self.reconnectTimer = None
         self.reconnectAttempts = 0
+        self.connector = None
         self.smpp = None
         self.connectionRetry = True
         self.config = config
@@ -81,6 +82,7 @@ class SMPPClientFactory(ClientFactory):
         self.log.warning("msgHandlerStub: Received an unhandled message %s ...", pdu)
 
     def startedConnecting(self, connector):
+        self.connector = connector
         self.log.info("Connecting to %s ...", connector.getDestination())
 
     def getExitDeferred(self):
@@ -127,6 +129,7 @@ class SMPPClientFactory(ClientFactory):
             if self.connectDeferred.called is True:
                 self.connectDeferred = defer.Deferred()
                 self.connectDeferred.addCallback(self.bind)
+                self.connectDeferred.addErrback(lambda reason: self.log.error("Reconnecting failed: %s", reason))
 
             # And try to connect again
             connector.connect()
@@ -170,6 +173,8 @@ class SMPPClientFactory(ClientFactory):
             self.reconnectTimer = None
 
         self.connectionRetry = False
+        if self.connector is not None and self.connector.state == 'connecting':
+            self.connector.stopConnecting()
 
     def disconnectAndDontRetryToConnect(self):
         self.log.info('Ordering a disconnect with no further reconnections.')

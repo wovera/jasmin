@@ -1312,7 +1312,7 @@ class SimpleNonConnectedSubmitSmDeliveryTestCases(RouterPBProxy, SMPPClientManag
         self.assertEqual(lastErrorStatus, 403)
 
         # Since Connector doesnt really exist, the message will not be routed
-        # to a queue, a 500 error will be returned, and more details will be written
+        # to a queue, a 503 error will be returned, and more details will be written
         # in smpp client manager log:
         # 'Trying to enqueue a SUBMIT_SM to a connector with an unknown cid: '
         agent = Agent(reactor)
@@ -1321,7 +1321,7 @@ class SimpleNonConnectedSubmitSmDeliveryTestCases(RouterPBProxy, SMPPClientManag
 
         lastErrorStatus = response.code
 
-        self.assertEqual(lastErrorStatus, 500)
+        self.assertEqual(lastErrorStatus, 503)
 
         # Now we'll create the connecter and send an MT to it
         yield self.SMPPClientManagerPBProxy.connect('127.0.0.1', self.CManagerPort)
@@ -1373,7 +1373,7 @@ class SubmitSmTestCaseTools:
                                          route_rate=0.0, user=None, port=None, dlr_msg_id_bases=0,
                                          source_addr_ton=AddrTon.NATIONAL, source_addr_npi=AddrNpi.ISDN,
                                          dest_addr_ton=AddrTon.INTERNATIONAL, dest_addr_npi=AddrNpi.ISDN,
-                                         route=None, route_order=1, c1=None):
+                                         route=None, route_order=1, c1=None, submit_sm_throughput=1):
         # Routing stuff
         g1 = Group(1)
         yield self.group_add(g1)
@@ -1410,6 +1410,7 @@ class SubmitSmTestCaseTools:
                                     source_addr_npi=source_addr_npi,
                                     dest_addr_ton=dest_addr_ton,
                                     dest_addr_npi=dest_addr_npi,
+                                    submit_sm_throughput=submit_sm_throughput,
                                     )
         yield self.SMPPClientManagerPBProxy.add(c1Config)
 

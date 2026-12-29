@@ -16,7 +16,7 @@ from smpp.pdu.pdu_types import RegisteredDeliveryReceipt
 from smpp.twisted.protocol import SMPPSessionStates
 from .configs import SMPPClientSMListenerConfig
 from .content import SubmitSmContent
-from .listeners import SMPPClientSMListener, IDEMPOTENCY_KEY
+from .listeners import SMPPClientSMListener
 
 LOG_CATEGORY = "jasmin-pb-client-mgmt"
 
@@ -42,6 +42,7 @@ class SMPPClientManagerPB(pb.Avatar):
         self.status_chan = None
         self.submit_chan = None
         self.submitLock = defer.DeferredLock()
+        self.connectorChanges = defer.DeferredLock()
 
         # Persistence flag, accessed through perspective_is_persisted
         self.persisted = True
@@ -64,7 +65,7 @@ class SMPPClientManagerPB(pb.Avatar):
 
     def addAmqpBroker(self, amqpBroker):
         self.amqpBroker = amqpBroker
-        self.amqpBroker.addChannelReadyCallback(self.reconsumeRunningConnectors)
+        self.amqpBroker.addChannelReadyCallback(self.reopenConnectorChannels)
 
         self.log.info('Added amqpBroker to SMPPClientManagerPB')
 
@@ -74,26 +75,32 @@ class SMPPClientManagerPB(pb.Avatar):
     def openSubmitChannel(self):
         # Confirm mode stays off the shared control channel; enabling it there blocks the smpps submit path.
         self.amqpBroker.addChannelReadyCallback(self.openSubmitChannel)
-        self.submit_chan = yield self.amqpBroker.newChannel()
-        yield self.submit_chan.confirm_delivery()
+        chan = yield self.amqpBroker.newChannel()
+        # A broker restart loses the exchange, and publishing to a missing one closes the channel.
+        yield chan.exchange_declare(exchange='messaging', exchange_type='topic')
+        yield chan.confirm_delivery()
+        self.submit_chan = chan
 
     @defer.inlineCallbacks
-    def reconsumeRunningConnectors(self):
+    def reopenConnectorChannels(self):
         """A connector's channel dies with the AMQP connection and a broker restart takes the topology with it,
         so a reconnect must redeclare and reconsume or the queue fills with nothing draining it."""
-        for connector in self.connectors:
-            if connector['service'].running != 1:
-                continue
-
-            try:
-                connector['chan'] = yield self.setupConnectorChannel(connector['id'])
-                connector['consumer_tag'] = None
-                # The broker took back every delivery of the channel that died.
-                connector['sm_listener'].in_flight.clear()
-                yield self.consumeSubmitSmQueue(connector)
-            except Exception as e:
-                # Swallowed so one connector cannot strand the others still to be resumed.
-                self.log.error('Could not resume consuming for connector [%s]: %s', connector['id'], e)
+        yield self.connectorChanges.acquire()
+        try:
+            for connector in self.connectors:
+                if connector['chan'].is_open:
+                    continue
+                try:
+                    connector['chan'] = yield self.setupConnectorChannel(connector['id'])
+                    connector['consumer_tag'] = None
+                    connector['sm_listener'].forgetDeliveries()
+                    if connector['service'].running == 1:
+                        yield self.consumeSubmitSmQueue(connector)
+                except Exception as e:
+                    # Swallowed so one connector cannot strand the others still to be reopened.
+                    self.log.error('Could not reopen the channel of connector [%s]: %s', connector['id'], e)
+        finally:
+            self.connectorChanges.release()
 
     def addRedisClient(self, redisClient):
         self.redisClient = redisClient
@@ -284,7 +291,6 @@ class SMPPClientManagerPB(pb.Avatar):
             'service': serviceManager,
             'chan': chan,
             'consumer_tag': None,
-            'submit_sm_q': None,
             'sm_listener': smListener})
 
         self.log.info('Added a new connector: %s', c.id)
@@ -431,7 +437,6 @@ class SMPPClientManagerPB(pb.Avatar):
         sm_listener.setSubmitSmQ(submit_sm_q)
         submit_sm_q.get().addCallback(sm_listener._on_message).addErrback(sm_listener.submit_sm_errback)
         connector['consumer_tag'] = consumerTag
-        connector['submit_sm_q'] = submit_sm_q
 
         defer.returnValue(True)
 
@@ -454,7 +459,6 @@ class SMPPClientManagerPB(pb.Avatar):
 
             # Cleaning
             self.log.debug('Cleaning objects in connector [%s]', cid)
-            connector['submit_sm_q'] = None
             connector['consumer_tag'] = None
 
         if delQueues:
@@ -598,10 +602,9 @@ class SMPPClientManagerPB(pb.Avatar):
 
     @defer.inlineCallbacks
     def perspective_submit_sm(self, uid, cid, SubmitSmPDU, submit_sm_bill, priority=1, validity_period=None,
-                              pickled=True, dlr_url=None, dlr_level=1, dlr_method='POST', dlr_connector=None,
-                              source_connector='httpapi', msgid=None, tags=None, answer_connector=False):
-        """This will enqueue a submit_sm to a connector; answer_connector returns (msgid, cid) instead of msgid,
-        naming the connector the message was first accepted for even when a retry is deduplicated.
+                              pickled=True, dlr_url=None, dlr_level=0, dlr_method='POST', dlr_connector=None,
+                              source_connector='httpapi', msgid=None, tags=None):
+        """This will enqueue a submit_sm to a connector
         """
         connector = self.getConnector(cid)
         if connector is None:
@@ -633,126 +636,92 @@ class SMPPClientManagerPB(pb.Avatar):
             PickledSubmitSmPDU = SubmitSmPDU
             SubmitSmPDU = pickle.loads(PickledSubmitSmPDU)
 
-        idem_key = None
-        if msgid is not None:
+        # Publishing a pickled PDU
+        self.log.debug('Publishing SubmitSmPDU with routing_key=%s, priority=%s', pubQueueName, priority)
+        c = SubmitSmContent(
+            uid=uid,
+            body=PickledSubmitSmPDU,
+            replyto=responseQueueName,
+            submit_sm_bill=submit_sm_bill,
+            priority=priority,
+            expiration=validity_period,
+            msgid=msgid,
+            source_connector='httpapi' if source_connector == 'httpapi' else 'smppsapi',
+            destination_cid=cid,
+            tags=tags)
+        # Written before the publish, and awaited on both ingresses: the SMSC round trip can complete
+        # before a write issued after it lands, and a submit_sm_resp that finds no map is discarded, taking
+        # the receipt chain with it.
+        if source_connector == 'httpapi' and dlr_level in [1, 2, 3]:
+            # A requested receipt (dlr_level > 0) enqueues the redis 'dlr' map regardless of dlr_url: the map also
+            # drives the AMQP outcome forwarder, which must fire for a url-less receipt request too.
             if self.redisClient is None or str(self.redisClient) == '<Redis Connection: Not connected>':
-                # fail closed: without the dedup store a caller retry could double-submit to the wire
-                self.log.error('Idempotent submit [msgid:%s] refused: Redis not connected', msgid)
+                self.log.error('Submit [msgid:%s] refused: Redis is not connected, so its receipt could not be mapped',
+                               c.properties['message-id'])
                 defer.returnValue(False)
-            idem_key = IDEMPOTENCY_KEY % msgid
-            claimed = yield self.redisClient.set(
-                idem_key, cid, expire=connector['config'].dlr_expiry, only_if_not_exists=True)
-            if not claimed:
-                self.log.info('Idempotent submit [msgid:%s] deduplicated; replaying original accept', msgid)
-                if answer_connector:
-                    accepted_cid = yield self.redisClient.get(idem_key)
-                    defer.returnValue((msgid, None if accepted_cid is None else str(accepted_cid)))
-                defer.returnValue(msgid)
+            expiry = connector['sm_listener'].submitStateTtl(c.properties['headers'])
+            self.log.debug('Setting DLR url (%s) and level (%s) for message id:%s, expiring in %s',
+                           dlr_url,
+                           dlr_level,
+                           c.properties['message-id'],
+                           expiry)
+            # Set values and callback expiration setting
+            hashKey = "dlr:%s" % (c.properties['message-id'])
+            hashValues = {'sc': 'httpapi',
+                          'url': dlr_url if dlr_url is not None else '',
+                          'level': dlr_level,
+                          'method': dlr_method,
+                          'connector': dlr_connector,
+                          'expiry': expiry}
+            yield self.redisClient.hmset(hashKey, hashValues)
+            yield self.redisClient.expire(hashKey, expiry)
+        elif (isinstance(source_connector, SMPPServerProtocol) and
+              SubmitSmPDU.params['registered_delivery'].receipt != RegisteredDeliveryReceipt.NO_SMSC_DELIVERY_RECEIPT_REQUESTED):
+            # If submit_sm is successfully sent from a SMPPServerProtocol connector and DLR is
+            # requested, then map message-id to the source_connector to permit related deliver_sm
+            # messages holding further receipts to be sent back to the right connector
+            if self.redisClient is None or str(self.redisClient) == '<Redis Connection: Not connected>':
+                self.log.warning("SMPPs mapping is not done for SubmitSmPDU [msgid:%s], RC is not connected.",
+                              c.properties['message-id'])
+            else:
+                self.log.debug(
+                    'Setting SMPPs connector (%s) mapping for msgid:%s, registered_dlr: %s, expiring in %s',
+                    source_connector.system_id,
+                    c.properties['message-id'],
+                    SubmitSmPDU.params['registered_delivery'],
+                    source_connector.factory.config.dlr_expiry)
+                # Set values and callback expiration setting
+                hashKey = "dlr:%s" % (c.properties['message-id'])
+                hashValues = {'sc': 'smppsapi',
+                              'system_id': source_connector.system_id,
+                              'source_addr_ton': SubmitSmPDU.params['source_addr_ton'],
+                              'source_addr_npi': SubmitSmPDU.params['source_addr_npi'],
+                              'source_addr': SubmitSmPDU.params['source_addr'],
+                              'dest_addr_ton': SubmitSmPDU.params['dest_addr_ton'],
+                              'dest_addr_npi': SubmitSmPDU.params['dest_addr_npi'],
+                              'destination_addr': SubmitSmPDU.params['destination_addr'],
+                              'sub_date': datetime.datetime.now(),
+                              'rd_receipt': SubmitSmPDU.params['registered_delivery'].receipt,
+                              'expiry': source_connector.factory.config.dlr_expiry}
+                yield self.redisClient.hmset(hashKey, hashValues)
+                yield self.redisClient.expire(hashKey, source_connector.factory.config.dlr_expiry)
 
-        publish_not_confirmed = False
+        yield self.submitLock.acquire()
         try:
-            # Publishing a pickled PDU
-            self.log.debug('Publishing SubmitSmPDU with routing_key=%s, priority=%s', pubQueueName, priority)
-            c = SubmitSmContent(
-                uid=uid,
-                body=PickledSubmitSmPDU,
-                replyto=responseQueueName,
-                submit_sm_bill=submit_sm_bill,
-                priority=priority,
-                expiration=validity_period,
-                msgid=msgid,
-                source_connector='httpapi' if source_connector == 'httpapi' else 'smppsapi',
-                destination_cid=cid,
-                tags=tags)
-            # Written before the publish, and awaited on both ingresses: the SMSC round trip can complete
-            # before a write issued after it lands, and a submit_sm_resp that finds no map is discarded, taking
-            # the receipt chain with it.
-            if source_connector == 'httpapi' and dlr_level in [1, 2, 3]:
-                # A requested receipt (dlr_level > 0) enqueues the redis 'dlr' map regardless of dlr_url: the map also
-                # drives the AMQP outcome forwarder, which must fire for a url-less receipt request too.
-                if self.redisClient is None or str(self.redisClient) == '<Redis Connection: Not connected>':
-                    self.log.warning("DLR is not enqueued for SubmitSmPDU [msgid:%s], RC is not connected.",
-                                  c.properties['message-id'])
-                else:
-                    expiry = connector['sm_listener'].submitStateTtl(c.properties['headers'])
-                    self.log.debug('Setting DLR url (%s) and level (%s) for message id:%s, expiring in %s',
-                                   dlr_url,
-                                   dlr_level,
-                                   c.properties['message-id'],
-                                   expiry)
-                    # Set values and callback expiration setting
-                    hashKey = "dlr:%s" % (c.properties['message-id'])
-                    hashValues = {'sc': 'httpapi',
-                                  'url': dlr_url if dlr_url is not None else '',
-                                  'level': dlr_level,
-                                  'method': dlr_method,
-                                  'connector': dlr_connector,
-                                  'expiry': expiry}
-                    yield self.redisClient.hmset(hashKey, hashValues)
-                    yield self.redisClient.expire(hashKey, expiry)
-            elif (isinstance(source_connector, SMPPServerProtocol) and
-                  SubmitSmPDU.params['registered_delivery'].receipt != RegisteredDeliveryReceipt.NO_SMSC_DELIVERY_RECEIPT_REQUESTED):
-                # If submit_sm is successfully sent from a SMPPServerProtocol connector and DLR is
-                # requested, then map message-id to the source_connector to permit related deliver_sm
-                # messages holding further receipts to be sent back to the right connector
-                if self.redisClient is None or str(self.redisClient) == '<Redis Connection: Not connected>':
-                    self.log.warning("SMPPs mapping is not done for SubmitSmPDU [msgid:%s], RC is not connected.",
-                                  c.properties['message-id'])
-                else:
-                    self.log.debug(
-                        'Setting SMPPs connector (%s) mapping for msgid:%s, registered_dlr: %s, expiring in %s',
-                        source_connector.system_id,
-                        c.properties['message-id'],
-                        SubmitSmPDU.params['registered_delivery'],
-                        source_connector.factory.config.dlr_expiry)
-                    # Set values and callback expiration setting
-                    hashKey = "dlr:%s" % (c.properties['message-id'])
-                    hashValues = {'sc': 'smppsapi',
-                                  'system_id': source_connector.system_id,
-                                  'source_addr_ton': SubmitSmPDU.params['source_addr_ton'],
-                                  'source_addr_npi': SubmitSmPDU.params['source_addr_npi'],
-                                  'source_addr': SubmitSmPDU.params['source_addr'],
-                                  'dest_addr_ton': SubmitSmPDU.params['dest_addr_ton'],
-                                  'dest_addr_npi': SubmitSmPDU.params['dest_addr_npi'],
-                                  'destination_addr': SubmitSmPDU.params['destination_addr'],
-                                  'sub_date': datetime.datetime.now(),
-                                  'rd_receipt': SubmitSmPDU.params['registered_delivery'].receipt,
-                                  'expiry': source_connector.factory.config.dlr_expiry}
-                    yield self.redisClient.hmset(hashKey, hashValues)
-                    yield self.redisClient.expire(hashKey, source_connector.factory.config.dlr_expiry)
-
-            yield self.submitLock.acquire()
-            try:
-                if self.submit_chan is None or self.submit_chan.is_closed:
-                    self.log.error('Submit publish [msgid:%s] not attempted: submit channel closed', msgid)
-                    publish_not_confirmed = True
-                    raise IOError('Submit channel closed')
-                try:
-                    yield self.amqpBroker.withinDeadline(self.submit_chan.basic_publish(
-                        exchange='messaging', routing_key=pubQueueName,
-                        body=c.pika_body, properties=c.pika_properties, mandatory=True))
-                except (NackError, UnroutableError) as e:
-                    self.log.error('Submit publish [msgid:%s] refused by the broker: %s', msgid, e)
-                    publish_not_confirmed = True
-                    raise
-                except Exception as e:
-                    # The claim stays: a retry must replay this submit's outcome rather than queue it a second time.
-                    self.log.error('Submit publish [msgid:%s] not confirmed, outcome unknown: %s', msgid, e)
-                    raise SubmitInDoubtError() from e
-            finally:
-                self.submitLock.release()
-            connector['sm_listener'].last_ready_count += 1
-        except SubmitInDoubtError:
-            raise
-        except Exception:
-            # Release the claim on ANY post-claim failure, not only a failed publish: left held, the caller's
-            # retry is answered "already accepted" for a message that never reached the queue.
-            if idem_key is not None:
-                yield self.redisClient.delete(idem_key)
-            if publish_not_confirmed:
+            if self.submit_chan is None or self.submit_chan.is_closed:
+                self.log.error('Submit publish [msgid:%s] not attempted: submit channel closed', msgid)
                 defer.returnValue(False)
-            raise
+            yield self.amqpBroker.withinDeadline(self.submit_chan.basic_publish(
+                exchange='messaging', routing_key=pubQueueName,
+                body=c.pika_body, properties=c.pika_properties, mandatory=True))
+        except (NackError, UnroutableError) as e:
+            self.log.error('Submit publish [msgid:%s] refused by the broker: %s', msgid, e)
+            defer.returnValue(False)
+        except Exception as e:
+            self.log.error('Submit publish [msgid:%s] not confirmed, outcome unknown: %s', msgid, e)
+            raise SubmitInDoubtError() from e
+        finally:
+            self.submitLock.release()
+        connector['sm_listener'].last_ready_count += 1
 
-        if answer_connector:
-            defer.returnValue((c.properties['message-id'], cid))
         defer.returnValue(c.properties['message-id'])

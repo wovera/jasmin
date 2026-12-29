@@ -39,7 +39,6 @@ class StatusTestCases(HTTPApiTestCases):
             'service': service,
             'chan': Mock(),
             'consumer_tag': None,
-            'submit_sm_q': None,
             'sm_listener': sm_listener,
         })
 

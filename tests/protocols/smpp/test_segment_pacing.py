@@ -1,10 +1,12 @@
 from unittest.mock import Mock
 
-from smpp.pdu.error import SMPPGenericNackTransactionError, SMPPProtocolError
+from smpp.pdu.error import SMPPClientError, SMPPGenericNackTransactionError, SMPPProtocolError
 from smpp.pdu.operations import DeliverSMResp, EnquireLink, GenericNack
 from smpp.pdu.pdu_types import CommandStatus
 from smpp.twisted.protocol import SMPPSessionStates
 from twisted.internet import task
+from twisted.internet.error import ConnectionLost
+from twisted.python.failure import Failure
 from twisted.trial.unittest import TestCase
 
 from jasmin.protocols.smpp import protocol as protocol_module
@@ -96,6 +98,18 @@ class SegmentFailureTestCase(ClientProtocolFixture, TestCase):
 
         self.assertFalse(transaction.called)
         self.assertEqual(len(self.protocol.longSubmitSmTxns), 1)
+
+
+class LostConnectionTestCase(ClientProtocolFixture, TestCase):
+    def test_unanswered_submits_fail_as_soon_as_the_connection_is_lost(self):
+        self.protocol.transport, self.protocol.port = Mock(), 2775
+        transactions = [self.protocol.doSendRequest(self._submit(content), 30) for content in ('Hello', 'x' * 400)]
+
+        self.protocol.connectionLost(Failure(ConnectionLost()))
+
+        for transaction in transactions:
+            self.failureResultOf(transaction, SMPPClientError)
+        self.assertEqual(self.clock.getDelayedCalls(), [])
 
 
 class SegmentDeadlineTestCase(ClientProtocolFixture, TestCase):

@@ -7,6 +7,7 @@ import pickle
 import logging
 import time
 import uuid
+from unittest.mock import Mock
 
 from twisted.internet import defer, reactor
 from twisted.trial.unittest import TestCase
@@ -511,3 +512,28 @@ class ChannelReadyCallbackTestCase(AmqpTestCase):
         amqp.addChannelReadyCallback(self.Consumer().subscribe)
 
         self.assertEqual(len(amqp.channelReadyCallbacks), 2)
+
+    def test_a_callback_that_waits_or_fails_holds_up_no_other(self):
+        amqp = AmqpFactory(self.config)
+        amqp.preConnect()
+        other = Mock()
+        for callback in (lambda: defer.Deferred(), Mock(side_effect=IOError('unattended')), other):
+            amqp.addChannelReadyCallback(callback)
+
+        amqp._on_connection_ready(Mock(channel=Mock(return_value=defer.succeed(Mock()))))
+
+        other.assert_called_once_with()
+
+    def test_a_callback_registered_by_a_consumer_the_connection_woke_runs_from_the_next_connection_on(self):
+        amqp = AmqpFactory(self.config)
+        amqp.preConnect()
+        subscribe = Mock()
+        amqp.getChannelReadyDeferred().addCallback(lambda _: amqp.addChannelReadyCallback(subscribe))
+        connection = Mock(channel=Mock(side_effect=lambda: defer.succeed(Mock())))
+
+        amqp._on_connection_ready(connection)
+        subscribe.assert_not_called()
+
+        amqp.preConnect()
+        amqp._on_connection_ready(connection)
+        subscribe.assert_called_once_with()

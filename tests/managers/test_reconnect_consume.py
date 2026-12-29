@@ -49,8 +49,34 @@ class ReconnectConsumeTestCase(SMPPClientPBProxyTestCase):
         yield chan.queue_declare(queue=queue_name, passive=True)
 
     @defer.inlineCallbacks
+    def test_a_connector_stopped_across_a_reconnect_can_still_be_started(self):
+        yield self.connect('127.0.0.1', self.pbPort)
+        yield self.add(self.defaultConfig)
+        yield self.start(self.defaultConfig.id)
+        yield self.stop(self.defaultConfig.id)
+
+        self.amqpBroker.client.transport.loseConnection()
+        yield waitFor(4)
+        started = yield self.start(self.defaultConfig.id)
+        yield self.stop(self.defaultConfig.id)
+
+        self.assertTrue(started)
+
+    @defer.inlineCallbacks
+    def test_a_channel_opened_since_the_reconnect_is_left_alone(self):
+        connector = yield self._runningConnector()
+        chan = connector['chan']
+        connector['sm_listener'].in_flight.add('on-the-wire')
+
+        yield self.clientManagerPB.reopenConnectorChannels()
+
+        self.assertIs(connector['chan'], chan)
+        self.assertEqual(connector['sm_listener'].in_flight, {'on-the-wire'})
+
+    @defer.inlineCallbacks
     def test_resume_keeps_the_prefetch_limit_that_throttles_the_connector(self):
         connector = yield self._runningConnector()
+        yield connector['chan'].close()
 
         openedChannels = []
         newChannel = self.amqpBroker.newChannel
@@ -64,7 +90,7 @@ class ReconnectConsumeTestCase(SMPPClientPBProxyTestCase):
 
         self.amqpBroker.newChannel = recordingNewChannel
         try:
-            yield self.clientManagerPB.reconsumeRunningConnectors()
+            yield self.clientManagerPB.reopenConnectorChannels()
         finally:
             self.amqpBroker.newChannel = newChannel
 

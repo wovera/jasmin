@@ -141,6 +141,8 @@ class AmqpFactory(ClientFactory):
             self.connected = True
             self.reconnectAttempts = 0
             self.queues = []
+            # A consumer that registers once channelReady wakes it has already subscribed on this connection.
+            callbacks = list(self.channelReadyCallbacks)
             self.channelReady.callback(self)
             if self.connectDeferred is not None and not self.connectDeferred.called:
                 self.connectDeferred.callback(self)
@@ -148,12 +150,10 @@ class AmqpFactory(ClientFactory):
             self._on_connection_failed(e)
             return
 
-        for callback in list(self.channelReadyCallbacks):
-            try:
-                yield defer.maybeDeferred(callback)
-            except Exception as e:
-                # Swallowed so one consumer cannot strand the others on this connection.
-                self.log.error("Channel-ready callback failed; its queue is unattended: %s", e)
+        # Neither awaited nor raised, so one consumer cannot hold up or strand the others on this connection.
+        for callback in callbacks:
+            defer.maybeDeferred(callback).addErrback(lambda failure: self.log.error(
+                "Channel-ready callback failed; its queue is unattended: %s", failure))
 
     @defer.inlineCallbacks
     def _reopen_control_channel(self, reason, connection):

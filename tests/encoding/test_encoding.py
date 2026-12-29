@@ -49,7 +49,7 @@ class CodingTestCases(RouterPBProxy, HappySMSCTestCase, SubmitSmTestCaseTools):
     @defer.inlineCallbacks
     def run_test(self, content, encoded_content=None, datacoding=None, port=1401):
         yield self.connect('127.0.0.1', self.pbPort)
-        yield self.prepareRoutingsAndStartConnector()
+        yield self.prepareRoutingsAndStartConnector(submit_sm_throughput=0)
 
         # Set content
         self.params['content'] = content

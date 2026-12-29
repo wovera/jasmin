@@ -35,7 +35,6 @@ from jasmin.tools import qos
 LOG_CATEGORY = "jasmin-sm-listener"
 UDH_INFORMATION_ELEMENT_HEADER_LENGTH = 2
 UDH_INFORMATION_ELEMENT_LENGTHS = {0x00: 3, 0x08: 4, 0x04: 2, 0x05: 4}
-IDEMPOTENCY_KEY = 'idem:%s'
 WIRE_CLAIM_KEY = 'wire:%s'
 OUTCOME_KEY = 'outcome:%s'
 OUTCOME_PUBLISH_MAX_ATTEMPTS = 5
@@ -145,12 +144,16 @@ class SMPPClientSMListener:
         self.log.debug('Setting a new submit_sm_q: %s', queue)
         self.submit_sm_q = queue
 
-    def clearRejectTimer(self, msgid):
-        if msgid in self.rejectTimers:
-            timer = self.rejectTimers[msgid]
-            if timer.active():
-                timer.cancel()
-            del self.rejectTimers[msgid]
+    def clearRejectTimer(self, message):
+        timer = self.rejectTimers.pop(message, None)
+        if timer is not None and timer.active():
+            timer.cancel()
+
+    def forgetDeliveries(self):
+        """The broker takes back every delivery of a channel that died and hands it out again."""
+        for message in list(self.rejectTimers):
+            self.clearRejectTimer(message)
+        self.in_flight.clear()
 
     def requeueHeldMessages(self):
         """Run every delayed requeue now, instead of when its delay ends."""
@@ -179,10 +182,9 @@ class SMPPClientSMListener:
                                       message=message,
                                       requeue=1)
 
-            # If any, clear timer before setting a new one
-            self.clearRejectTimer(msgid)
-
-            self.rejectTimers[msgid] = timer
+            # Keyed by delivery: two deliveries sharing a message-id each need their own settlement.
+            self.clearRejectTimer(message)
+            self.rejectTimers[message] = timer
             defer.returnValue(timer)
         else:
             self.log.debug("Requeuing SubmitSmPDU[%s] without delay", msgid)
@@ -190,7 +192,8 @@ class SMPPClientSMListener:
 
     def rejectMessage(self, message, requeue=0):
         msgid = message.content.properties['message-id']
-        self.in_flight.discard(msgid)
+        self.in_flight.discard(message)
+        self.clearRejectTimer(message)
         if not requeue:
             self.submit_retrials.pop(msgid, None)
         if not self.amqpBroker.connected:
@@ -206,7 +209,7 @@ class SMPPClientSMListener:
 
     def ackMessage(self, message):
         msgid = message.content.properties['message-id']
-        self.in_flight.discard(msgid)
+        self.in_flight.discard(message)
         self.submit_retrials.pop(msgid, None)
         if not self.amqpBroker.connected:
             self.log.error("Cannot ack message, AMQP Broker is not connected !")
@@ -226,8 +229,6 @@ class SMPPClientSMListener:
         try:
             if self.config.emit_discard_dlr:
                 yield self.publishOutcome(msgid, 'messaging', 'dlr.discard', discard, attempts)
-            if reason == 'smppc_not_ready' and self.redisClient is not None:
-                yield self.redisClient.delete(IDEMPOTENCY_KEY % msgid)
         except Exception as e:
             self.discard_retrials[msgid] = attempts + 1
             self.log.error("Discard of SubmitSmPDU[%s] (%s) failed, message requeued: %s", msgid, reason, e)
@@ -260,8 +261,8 @@ class SMPPClientSMListener:
             yield self.redisClient.delete(WIRE_CLAIM_KEY % msgid)
         except Exception as e:
             self.log.error("Wire claim of refused SubmitSmPDU[%s] not released, retrying: %s", msgid, e)
-            self.clearRejectTimer(msgid)
-            self.rejectTimers[msgid] = reactor.callLater(
+            self.clearRejectTimer(message)
+            self.rejectTimers[message] = reactor.callLater(
                 self.SMPPClientFactory.config.requeue_delay, self.requeueRefused, message, delay)
             return
         yield self.rejectAndRequeueMessage(message, delay=delay)
@@ -311,7 +312,6 @@ class SMPPClientSMListener:
             return
         self.handoff_retrials.pop(msgid, None)
         self.answered.pop(msgid, None)
-        self.clearRejectTimer(msgid)
         yield self.ackMessage(message)
 
     @defer.inlineCallbacks
@@ -337,7 +337,7 @@ class SMPPClientSMListener:
     def _on_message(self, received):
         # Wrap pika's ReceivedMessage in the txamqp-style shim submit_sm_callback below expects.
         message = DeliveryMessage(received)
-        self.in_flight.add(message.content.properties['message-id'])
+        self.in_flight.add(message)
         return self.submit_sm_callback(message)
 
     def isBound(self):
@@ -506,7 +506,7 @@ class SMPPClientSMListener:
             self.submit_retrials[msgid] = self.submit_retrials.get(msgid, 0) + 1
             self.log.debug("Sending SubmitSmPDU[%s] through SMPPClientFactory [cid:%s], attempt %s.",
                            msgid, self.SMPPClientFactory.config.id, self.submit_retrials[msgid])
-            SubmitSmPDU.on_segment_answered = partial(self.mapSegmentReceipt, msgid)
+            SubmitSmPDU.on_segment_answered = partial(self.mapReceipt, msgid)
             d = self.SMPPClientFactory.smpp.sendDataRequest(SubmitSmPDU)
             d.addCallback(self.submit_sm_resp_event, message)
             yield d
@@ -537,9 +537,9 @@ class SMPPClientSMListener:
             defer.returnValue(False)
 
     @defer.inlineCallbacks
-    def mapSegmentReceipt(self, msgid, response):
-        """A segment can be delivered and reported while later ones are unanswered, so its receipt is made findable
-        at once instead of with the whole submit's outcome."""
+    def mapReceipt(self, msgid, response):
+        """A receipt can come back while later segments are unanswered or the broker is away, so it is made findable at
+        once instead of with the submit's outcome."""
         if response.status != CommandStatus.ESME_ROK:
             return
         try:
@@ -551,7 +551,7 @@ class SMPPClientSMListener:
             yield self.redisClient.hmset(key, {'msgid': msgid, 'connector_type': connector_type})
             yield self.redisClient.expire(key, expiry)
         except Exception as e:
-            self.log.warning("Segment receipt of [msgid:%s] not mapped early: %s", msgid, e)
+            self.log.warning("Receipt of [msgid:%s] not mapped early: %s", msgid, e)
 
     @defer.inlineCallbacks
     def submit_sm_resp_event(self, r, amqpMessage):
@@ -682,6 +682,8 @@ class SMPPClientSMListener:
             # Only a final outcome: a retryable error's receipt would evict the dlr: map a successful retry needs.
             if not will_be_retried:
                 if response.status == CommandStatus.ESME_ROK:
+                    if not segment_responses(r.request):
+                        yield self.mapReceipt(msgid, response)
                     dlr = DLR(pdu_type=response.id, msgid=msgid, status=response.status,
                               smpp_msgid=response.params['message_id'],
                               smpp_msgids=segment_smpp_msgids(r.request),
@@ -730,12 +732,7 @@ class SMPPClientSMListener:
         as a @TODO requiring knowledge of the queue api behaviour
         """
         if error.check(ConsumerCancelled) is None:
-            # @todo: implement this errback
-            # For info, this errback is called whenever an error has occurred inside submit_sm_callback
-            try:
-                error.raiseException()
-            except Exception as e:
-                self.log.error("Error in submit_sm_errback (%s): %s", type(e), e)
+            self.log.error("Error in submit_sm_errback (%s): %s", error.type, error.value)
 
     @defer.inlineCallbacks
     def concatDeliverSMs(self, hashKey, splitMethod, total_segments):
@@ -1123,4 +1120,4 @@ class SMPPClientSMListener:
                 raise
             # Unknown exception handling
             self.log.critical('Got an unknown exception (%s): %s', type(e), e)
-            defer.returnValue(DataHandlerResponse(status=CommandStatus.ESME_RUNKNOWNERR))
+            defer.returnValue(DataHandlerResponse(status=CommandStatus.ESME_RX_T_APPN))

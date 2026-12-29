@@ -148,10 +148,9 @@ class Connectors(ControlResource):
     def __init__(self, SMPPClientManagerPB, control_token, log):
         ControlResource.__init__(self, control_token, log)
         self.manager = SMPPClientManagerPB
-        self.changes = defer.DeferredLock()
 
     def _handle(self, request, action):
-        return ControlResource._handle(self, request, partial(self.changes.run, action))
+        return ControlResource._handle(self, request, partial(self.manager.connectorChanges.run, action))
 
     def render_PUT(self, request):
         return self._handle(request, self._put)
@@ -175,7 +174,6 @@ class Connectors(ControlResource):
         consumer_tag, connector['consumer_tag'] = connector['consumer_tag'], None
         if consumer_tag is not None:
             yield connector['chan'].basic_cancel(consumer_tag=consumer_tag)
-            connector['submit_sm_q'] = None
         deadline = reactor.seconds() + SETTLE_TIMEOUT_SECONDS
         while listener.in_flight and reactor.seconds() < deadline:
             listener.requeueHeldMessages()

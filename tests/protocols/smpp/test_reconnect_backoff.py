@@ -1,9 +1,11 @@
+import gc
 from unittest.mock import Mock
 
 from smpp.pdu.error import SMPPSessionInitTimoutError
 from smpp.twisted.protocol import SMPPClientProtocol as twistedSMPPClientProtocol
 from smpp.twisted.protocol import SMPPSessionStates
-from twisted.internet import defer, task
+from twisted.internet import defer, reactor, task
+from twisted.internet.protocol import Factory
 from twisted.trial.unittest import TestCase
 
 from jasmin.managers.configs import SMPPClientPBConfig
@@ -60,3 +62,30 @@ class SMPPReconnectBackoffTestCase(TestCase):
             service.startService()
 
             self.assertEqual(bool(service.running), reconnects)
+
+    def test_a_reconnection_that_fails_leaves_no_unhandled_error(self):
+        self.factory.connectDeferred = defer.succeed(None)
+
+        self.factory.reConnect(Mock())
+        self.factory.connectDeferred.errback(ConnectionRefusedError())
+        self.factory.connectDeferred = None
+        gc.collect()
+
+        self.assertEqual(self.flushLoggedErrors(), [])
+
+
+class StopWhileConnectingTestCase(TestCase):
+    @defer.inlineCallbacks
+    def test_a_service_stopped_while_it_connects_never_reaches_the_smsc(self):
+        smsc = Factory()
+        smsc.buildProtocol = Mock(return_value=None)
+        port = reactor.listenTCP(0, smsc, interface='127.0.0.1')
+        self.addCleanup(port.stopListening)
+        service = SMPPClientService(SMPPClientConfig(id='stopped', port=port.getHost().port), SMPPClientPBConfig())
+
+        service.startService()
+        service.stopService()
+        yield task.deferLater(reactor, 0.5, lambda: None)
+
+        smsc.buildProtocol.assert_not_called()
+        self.assertEqual(service.stopCounter, 1)

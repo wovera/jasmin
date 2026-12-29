@@ -157,53 +157,6 @@ class DiscardReceiptTestCase(ListenerFixture, TestCase):
         self.assertLessEqual(max(delays), 1.25 * BACKOFF_CEILING_SECONDS)
 
     @defer.inlineCallbacks
-    def test_not_ready_discard_releases_the_idempotency_claim(self):
-        listener, broker = self._listener()
-        listener.redisClient.delete = Mock(return_value=defer.succeed(1))
-        over_aged = datetime.now() - timedelta(seconds=listener.SMPPClientFactory.config.submit_max_age_smppc_not_ready + 1)
-
-        yield listener.submit_sm_callback(self._message(created_at=over_aged))
-
-        listener.redisClient.delete.assert_called_once_with('idem:discard-probe')
-        self.assertEqual(broker.publish_confirmed.call_args.kwargs['content'].properties['headers']['discard_reason'],
-                         'smppc_not_ready')
-
-    @defer.inlineCallbacks
-    def test_not_ready_discard_waits_while_the_idempotency_claim_cannot_be_released(self):
-        listener, broker = self._listener()
-        listener.redisClient.delete = Mock(return_value=defer.fail(Exception('redis down')))
-        listener.rejectAndRequeueMessage = Mock(return_value=defer.succeed(None))
-        over_aged = datetime.now() - timedelta(seconds=listener.SMPPClientFactory.config.submit_max_age_smppc_not_ready + 1)
-        message = self._message(created_at=over_aged)
-
-        yield listener.submit_sm_callback(message)
-
-        listener.rejectMessage.assert_not_called()
-        listener.rejectAndRequeueMessage.assert_called_once()
-        self.assertEqual(listener.rejectAndRequeueMessage.call_args.args, (message,))
-
-    @defer.inlineCallbacks
-    def test_not_ready_discard_keeps_the_idempotency_claim_until_its_receipt_is_confirmed(self):
-        listener, broker = self._listener()
-        listener.redisClient.delete = Mock(return_value=defer.succeed(1))
-        broker.publish_confirmed = Mock(return_value=defer.fail(Exception('dlr.discard unconfirmed')))
-        listener.rejectAndRequeueMessage = Mock(return_value=defer.succeed(None))
-        over_aged = datetime.now() - timedelta(seconds=listener.SMPPClientFactory.config.submit_max_age_smppc_not_ready + 1)
-
-        yield listener.submit_sm_callback(self._message(created_at=over_aged))
-
-        listener.redisClient.delete.assert_not_called()
-
-    @defer.inlineCallbacks
-    def test_other_discards_keep_the_idempotency_claim(self):
-        listener, _ = self._listener()
-        listener.redisClient.delete = Mock(return_value=defer.succeed(1))
-
-        yield listener.submit_sm_callback(self._message(datetime.now() - timedelta(seconds=1)))
-
-        listener.redisClient.delete.assert_not_called()
-
-    @defer.inlineCallbacks
     def test_an_unreadable_body_still_rearms_the_consumer(self):
         listener, broker = self._listener()
 

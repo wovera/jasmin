@@ -67,7 +67,6 @@ class QueueDepthManagerTestCase(TestCase):
                 'service': Mock(),
                 'chan': chan,
                 'consumer_tag': None,
-                'submit_sm_q': None,
                 'sm_listener': sm_listener or Mock(),
             })
         return manager
