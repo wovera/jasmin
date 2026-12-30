@@ -480,8 +480,21 @@ class OutcomeHandoffTestCase(WireClaimFixture, TestCase):
 
         yield listener.submit_sm_callback(message)
 
-        self.assertEqual((yield self.redis.hget(accepted, 'msgid')), self.msgid)
+        self.assertEqual((yield self.redis.hgetall(accepted)),
+                         {'msgid': self.msgid, 'connector_type': 'httpapi', 'segment_seqnum': 1})
         self.assertGreater((yield self.redis.ttl(accepted)), 0)
+
+    @defer.inlineCallbacks
+    def test_the_receipt_map_of_a_segment_keeps_its_number(self):
+        listener, _, _ = self._accepting_listener()
+        submitted, accepted = 'dlr:%s' % self.msgid, queue_msgid_key('', '1')
+        self.addCleanup(self.redis.delete, [submitted, accepted])
+        yield self.redis.hmset(submitted, {'sc': 'httpapi', 'expiry': 60})
+
+        yield listener.mapReceipt(
+            self.msgid, SubmitSMResp(seqNum=1, status=CommandStatus.ESME_ROK, message_id=b'01'), 3)
+
+        self.assertEqual((yield self.redis.hget(accepted, 'segment_seqnum')), 3)
 
     @defer.inlineCallbacks
     def test_a_settled_redelivery_leaves_no_retry_tracking(self):

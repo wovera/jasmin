@@ -232,7 +232,8 @@ class DLRLookup:
     @defer.inlineCallbacks
     def forward_outcome(self, msgid, level, message_state='', command_status='', err='',
                         id_smsc='', sub='', dlvrd='', submit_date='', done_date='',
-                        connector='', discard_reason=None, accepted_segments=None, delivery=None):
+                        connector='', discard_reason=None, accepted_segments=None, segment_seqnum=None,
+                        delivery=None):
         if not self.config.dlr_forward_queue:
             return
 
@@ -257,6 +258,7 @@ class DLRLookup:
             'connector': connector,
             'discard_reason': discard_reason,
             'accepted_segments': accepted_segments,
+            'segment_seqnum': segment_seqnum,
         }
         # No message-id: one msgid spans several receipts, so it does not identify the AMQP envelope.
         content = Content(
@@ -470,7 +472,7 @@ class DLRLookup:
 
             q = yield self.redisClient.hgetall(
                 queue_msgid_key(message.content.properties['headers'].get('dlr_scope', ''), msgid))
-            if len(q) != 2 or 'msgid' not in q or 'connector_type' not in q:
+            if 'msgid' not in q or 'connector_type' not in q:
                 raise DLRMapNotFound('Got a DLR for an unknown message id: %s (coded:%s)' % (pdu_dlr_id, msgid))
 
             submit_sm_queue_id = q['msgid']
@@ -505,6 +507,7 @@ class DLRLookup:
                         submit_date=pdu_dlr_sdate,
                         done_date=pdu_dlr_ddate,
                         connector=pdu_cid,
+                        segment_seqnum=q.get('segment_seqnum'),
                         delivery=message)
 
                     # An empty url means the receipt was requested for AMQP forwarding only, so skip the HTTP throw.

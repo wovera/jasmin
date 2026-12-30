@@ -300,6 +300,18 @@ class ReceiptMapTestCase(DLRLookupFixture, TestCase):
         self.assertIn('dlr:m1', self.store)
 
     @defer.inlineCallbacks
+    def test_a_receipt_is_forwarded_with_the_number_of_the_segment_it_reports_on(self):
+        self.store['queue-msgid:2'] = {'msgid': 'm1', 'connector_type': 'httpapi', 'segment_seqnum': 3}
+        yield self._deliver(self._acceptance(smpp_msgids=[b'1', b'2'], smpp_msgid=b'2'))
+        self.lookup.amqpBroker.publish_confirmed.reset_mock()
+
+        yield self._deliver(self._receipt('2'))
+        yield self._deliver(self._receipt('1'))
+
+        self.assertEqual([json.loads(each.kwargs['content'].body)['segment_seqnum']
+                          for each in self.lookup.amqpBroker.publish_confirmed.call_args_list], [3, None])
+
+    @defer.inlineCallbacks
     def test_a_terminal_receipt_leaves_a_pending_acceptance_forwardable(self):
         acceptance = self._acceptance(smpp_msgid=b'7')
         self._fail('outcomes')

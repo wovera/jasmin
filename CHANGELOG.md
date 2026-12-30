@@ -9,6 +9,12 @@ on the fork mainline (newest first).
 
 ## Unreleased
 
+### 2026-12-30
+
+- **Added — a forwarded receipt names its segment.** A level-2 outcome carries `segment_seqnum`, the number of the segment
+  the receipt reports on, because receipts can come back in any order; it is 1 for a message sent whole. It is null when
+  the SMSC id was mapped before this change, or when Redis did not answer at the moment the segment was accepted.
+
 ### 2026-12-29
 
 - **Changed — `coding=0` carries ASCII.** `/send`, `/rate` and `/segments` encode the content of a `coding=0` request as

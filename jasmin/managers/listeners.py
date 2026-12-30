@@ -537,7 +537,7 @@ class SMPPClientSMListener:
             defer.returnValue(False)
 
     @defer.inlineCallbacks
-    def mapReceipt(self, msgid, response):
+    def mapReceipt(self, msgid, response, segment_seqnum=1):
         """A receipt can come back while later segments are unanswered or the broker is away, so it is made findable at
         once instead of with the submit's outcome."""
         if response.status != CommandStatus.ESME_ROK:
@@ -548,7 +548,8 @@ class SMPPClientSMListener:
                 return
             key = queue_msgid_key(getattr(self.SMPPClientFactory.config, 'dlr_scope', ''),
                                   normalize_smpp_msgid(response.params['message_id']))
-            yield self.redisClient.hmset(key, {'msgid': msgid, 'connector_type': connector_type})
+            yield self.redisClient.hmset(key, {'msgid': msgid, 'connector_type': connector_type,
+                                               'segment_seqnum': segment_seqnum})
             yield self.redisClient.expire(key, expiry)
         except Exception as e:
             self.log.warning("Receipt of [msgid:%s] not mapped early: %s", msgid, e)

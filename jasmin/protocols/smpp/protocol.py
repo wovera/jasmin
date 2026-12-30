@@ -267,7 +267,7 @@ class SMPPClientProtocol(twistedSMPPClientProtocol):
 
         head = self.longSubmitSmTxns[reqPDU.LongSubmitSm['msg_ref_num']]['txn'].request
         if hasattr(head, 'on_segment_answered'):
-            head.on_segment_answered(respPDU)
+            head.on_segment_answered(respPDU, reqPDU.LongSubmitSm['segment_seqnum'])
 
         # Decrement pending ACKs
         if self.longSubmitSmTxns[reqPDU.LongSubmitSm['msg_ref_num']]['nack_count'] > 0:

@@ -509,6 +509,10 @@ class LongSubmitSmTestCase(SimulatorTestCase):
         msgids = [response.params['message_id'] for response in responses]
         self.assertEqual(segment_smpp_msgids(sent[0]), msgids)
 
+    def assertEverySegmentAnnouncedItsNumber(self, pdu, nbrParts):
+        self.assertEqual([each.args[1:] for each in pdu.on_segment_answered.call_args_list],
+                         [(segment_seqnum,) for segment_seqnum in range(1, nbrParts + 1)])
+
 
 class LongSubmitSmWithSARTestCase(LongSubmitSmTestCase):
     def setUp(self):
@@ -641,6 +645,7 @@ class LongSubmitSmUsingSARTestCase(LongSubmitSmWithSARTestCase):
             short_message=content,
             data_coding=0,
         )
+        SubmitSmPDU.on_segment_answered = Mock()
         yield smpp.sendDataRequest(SubmitSmPDU)
 
         # Unbind & Disconnect
@@ -649,6 +654,7 @@ class LongSubmitSmUsingSARTestCase(LongSubmitSmWithSARTestCase):
         ##############
         # Assertions :
         self.runAsserts(smpp, content, int(len(content) / 153))
+        self.assertEverySegmentAnnouncedItsNumber(SubmitSmPDU, 4)
 
     @defer.inlineCallbacks
     def test_very_long_submit_sm_7bit(self):
@@ -825,6 +831,7 @@ class LongSubmitSmUsingUDHTestCase(LongSubmitSmWithUDHTestCase):
             short_message=content,
             data_coding=0,
         )
+        SubmitSmPDU.on_segment_answered = Mock()
         yield smpp.sendDataRequest(SubmitSmPDU)
 
         # Unbind & Disconnect
@@ -833,6 +840,7 @@ class LongSubmitSmUsingUDHTestCase(LongSubmitSmWithUDHTestCase):
         ##############
         # Assertions :
         self.runAsserts(smpp, content, int(len(content) / 153))
+        self.assertEverySegmentAnnouncedItsNumber(SubmitSmPDU, 5)
 
     @defer.inlineCallbacks
     def test_very_long_submit_sm_7bit(self):
